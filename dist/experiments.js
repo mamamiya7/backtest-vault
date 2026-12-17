@@ -181,9 +181,31 @@ function verifySettings(planned,actual){
  if(planned.parameters?.strategy?.marketTrend!==undefined||actual.parameters?.strategy?.marketTrend!==undefined){if(!Array.isArray(expectedFilter)||!Array.isArray(actualFilter)||!expectedFilter.length||!actualFilter.length)throw Error('Market Trend Filter settings do not match the approved trial.');verify(expectedFilter,actualFilter);}
  return true;
 }
+// A manual capture has genuine submission timestamps but no runner session
+// attestation. Keep its original key and distinguish it from automatic evidence.
+const manualId=id=>typeof id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
+function manualTiming(t,run){
+ const event=t.events.filter(x=>x.status==='strategy-submitting').at(-1);
+ const lag=Date.parse(run.parameters?.strategy?.at)-Date.parse(event?.at);
+ return Number.isFinite(lag)&&lag>=0&&lag<=60000;
+}
+function manualMatch(e,t,r){
+ const p=r?.parameters,s=p?.strategy;
+ if(e.demo||e.status!=='needs-review'||t.status!=='uncertain'||t.runId!==t.id||!manualId(r?.id)||r.experiment||r.demo||r.id===e.baseline.id||
+    r.source!=='https://zone.definedgesecurities.com/index.html#research'||r.provenance!=='recorded-at-submit'||!s||s.auxiliarySettingsUncaptured||!manualTiming(t,r))return null;
+ V.validate(r);
+ if(r.charts.length!==6||!r.trades.rows.length||r.trades.rows.length!==V.metrics(r).trades)return null;
+ verifySettings(expected(e,t),r);
+ const evidence={version:2,kind:'manual-link',strategySubmissionId:s.id,strategySubmittedAt:s.at,strategyStartedAt:s.startedAt,strategyCompletedAt:s.completedAt,portfolioSubmissionId:p.id,portfolioSubmittedAt:p.at,reportOpenedAt:p.reportOpenedAt,capturedAt:r.savedAt};
+ const linked={...r,experiment:{id:e.id,trialId:t.id,phase:t.phase,evidence}};
+ const trial={...t,status:'saved',runId:r.id,execution:{...t.execution,manualRunId:r.id}};
+ verifyEvidence(e,trial,linked);
+ return {trial,linked};
+}
 function verifyEvidence(e,t,run){
  const proof=run.experiment?.evidence,s=run.parameters?.strategy,p=run.parameters,execution=t.execution;
- if(!proof||proof.version!==1||!execution||typeof execution.sourceSession!=='string'||!execution.sourceSession||execution.sourceSession.length>80||proof.sourceSession!==execution.sourceSession)throw Error('Fresh source execution evidence is missing or belongs to another source session.');
+ const manual=proof?.version===2&&proof.kind==='manual-link'&&manualId(run.id)&&t.status==='saved'&&t.runId===run.id&&execution?.manualRunId===run.id&&manualTiming(t,run)&&run.provenance==='recorded-at-submit'&&!s?.auxiliarySettingsUncaptured;
+ if(!proof||(!manual&&(proof.version!==1||t.runId!==t.id||proof.sourceSession!==execution?.sourceSession))||!execution||typeof execution.sourceSession!=='string'||!execution.sourceSession||execution.sourceSession.length>80)throw Error('Fresh source execution evidence is missing or belongs to another source session.');
  if(!idOK(s?.id)||!idOK(p?.id)||proof.strategySubmissionId!==s.id||proof.portfolioSubmissionId!==p.id||s.started!==true||s.completed!==true)throw Error('Source submissions do not match this result.');
  const pairs=[['strategySubmittedAt',s.at],['strategyStartedAt',s.startedAt],['strategyCompletedAt',s.completedAt],['portfolioSubmittedAt',p.at],['reportOpenedAt',p.reportOpenedAt],['capturedAt',run.savedAt]];
  if(pairs.some(([key,value])=>!value||proof[key]!==value))throw Error('Source execution timestamps do not match this result.');
@@ -232,9 +254,9 @@ function validateWithPlan(e,planned){
  if(e.trials.some((t,i)=>t.ordinal!==i+1||t.id!==e.id+'-t'+(i+1))||e.trials.slice(0,discovery.length).some(t=>t.phase!=='discovery')||e.trials.slice(discovery.length).some((t,i)=>t.phase!==(i?'holdout':'validation')))throw Error('The planned trial stage order was altered.');
  if(e.trials.filter(t=>t.phase==='validation').length>1||e.trials.filter(t=>t.phase==='holdout').length>1)throw Error('Validation stages must remain frozen.');
  for(const phase of ['validation','holdout'])if(e.trials.some(t=>t.phase===phase)&&e.trials.some(t=>(t.phase==='discovery'||phase==='holdout'&&t.phase==='validation')&&!['saved','skipped'].includes(t.status)))throw Error('Finish all preceding trials before a frozen '+phase+' stage.');
- const ids=new Set(),validStates=['queued',...active,'saved','uncertain','skipped'];
+ const ids=new Set(),validStates=['queued','deferred',...active,'saved','uncertain','skipped'];
  if(!Array.isArray(e.events)||e.events.length>10000)throw Error('Invalid experiment history.');
- for(const t of e.trials){if(!idOK(t.id)||!idOK(t.runId)||t.id!==t.runId||!t.id.startsWith(e.id+'-t')||ids.has(t.id)||!validStates.includes(t.status)||!['discovery','validation','holdout'].includes(t.phase)||!Array.isArray(t.events))throw Error('Invalid trial journal.');ids.add(t.id);if(Object.keys(t.patch||{}).length!==e.dimensions.length||e.dimensions.some(d=>!d.values.includes(t.patch[d.key])))throw Error('Trial is outside the approved ranges.');if(t.phase!=='discovery'){if(!t.period||I.date(t.period.from)!==t.period.from||I.date(t.period.to)!==t.period.to||t.period.from>=t.period.to)throw Error('Invalid validation dates.');const parent=e.trials.find(x=>x.id===t.parentTrialId&&x.phase===(t.phase==='validation'?'discovery':'validation')),end=researchEnd(e,t.phase);if(!parent||parent.status!=='saved'||!same(t.patch,parent.patch)||t.period.from<=trialPeriod(e,parent).to||end&&t.period.from<=end)throw Error('Validation must preserve its candidate and use a later period, strictly after all preceding tested dates.');}
+ for(const t of e.trials){if(!idOK(t.id)||!idOK(t.runId)||(t.id!==t.runId&&(e.demo||t.status!=='saved'||!manualId(t.runId)||t.execution?.manualRunId!==t.runId||t.runId===e.baseline.id||e.trials.some(other=>other!==t&&other.runId===t.runId)))||!t.id.startsWith(e.id+'-t')||ids.has(t.id)||!validStates.includes(t.status)||!['discovery','validation','holdout'].includes(t.phase)||!Array.isArray(t.events))throw Error('Invalid trial journal.');ids.add(t.id);if(Object.keys(t.patch||{}).length!==e.dimensions.length||e.dimensions.some(d=>!d.values.includes(t.patch[d.key])))throw Error('Trial is outside the approved ranges.');if(t.phase!=='discovery'){if(!t.period||I.date(t.period.from)!==t.period.from||I.date(t.period.to)!==t.period.to||t.period.from>=t.period.to)throw Error('Invalid validation dates.');const parent=e.trials.find(x=>x.id===t.parentTrialId&&x.phase===(t.phase==='validation'?'discovery':'validation')),end=researchEnd(e,t.phase);if(!parent||parent.status!=='saved'||!same(t.patch,parent.patch)||t.period.from<=trialPeriod(e,parent).to||end&&t.period.from<=end)throw Error('Validation must preserve its candidate and use a later period, strictly after all preceding tested dates.');}
   // fresh=create(...) already validated the setup, every approved combination,
   // and source option domains. Discovery patches above match that exact queue;
   // later stages preserve an approved patch and validate their dates here.
@@ -296,7 +318,10 @@ function decisions(e,runs,phase='discovery'){
  return {items,eligible:groups.flatMap(g=>g.eligible),leaders:[],leader:null,neighbors:[],pending,complete:pending===0,groups,grouped:true,headline:!items.length?'Ready to collect evidence':'Compare matched test conditions',next:pending?'Finish the planned trials; results are compared within matching universes, timeframes, dates and portfolio settings.':'Choose a matched group to review its candidates. Different test conditions have separate comparisons.'};
 }
 function nextTrial(e,runs){
- const queued=e.trials.filter(t=>t.status==='queued');if(e.mode!=='adaptive'||!queued.length||queued[0].phase!=='discovery')return queued[0];
+ const ready=e.trials.filter(t=>t.status==='queued');
+ const queued=ready.filter(t=>!t.queueTail);
+ if(!queued.length)return ready.sort((a,b)=>a.queueTail-b.queueTail)[0];
+ if(e.mode!=='adaptive'||!queued.length||queued[0].phase!=='discovery')return queued[0];
  const d=decisions(e,runs);if(!d.leader||e.trials.filter(t=>t.status==='saved'&&t.phase==='discovery').length%3===0)return queued[0];
  // Deterministic bounded neighborhood search; every third step explores the seeded pool.
  const distance=t=>e.dimensions.reduce((sum,x)=>sum+(x.type==='enum'?Number(t.patch[x.key]!==d.leader.trial.patch[x.key]):Math.abs(x.values.indexOf(t.patch[x.key])-x.values.indexOf(d.leader.trial.patch[x.key]))),0);
@@ -314,7 +339,7 @@ function validation(e,trialId,period,phase='validation',now=new Date().toISOStri
 }
 function restored(e){validate(e);const x=clone(e);x.status='paused';delete x.owner;for(const t of x.trials)if(active.includes(t.status)){t.status='uncertain';t.error='Interrupted before backup. Review this trial before continuing.';}journal(x,'Imported paused; source tab must be selected again.');return x;}
 const editableDraft=e=>e?.status==='draft'&&!e.demo&&!e.owner&&e.baseline?.origin==='vault-setup'&&e.trials.length>0&&e.trials.every(t=>t.status==='queued'&&!t.execution&&!t.events.length);
-const canRetryUnsubmitted=t=>t?.status==='uncertain'&&!!t.execution?.claimedAt&&t.events.some(event=>event.status==='applying')&&!t.events.some(event=>['strategy-submitting','strategy-complete','portfolio-submitting','capturing','saved'].includes(event.status));
-const api={baseline,catalog,catalogFromSetup,fields,stageSnapshot,values,dateRange,dimensions,combos,create,expected,trialPeriod,researchEnd,verify,verifySettings,verifyEvidence,validate,createValidator,journal,transition,result,decisions,nextTrial,validation,restored,deletionReason,active,waitingForResult,trialDeadline,timeoutWarning,clone,editableDraft,canRetryUnsubmitted};
+const canRetryUnsubmitted=t=>t?.status==='uncertain'&&!!t.execution?.claimedAt&&t.events.some(event=>event.status==='applying')&&!t.events.slice(t.events.map(x=>x.status).lastIndexOf('applying')).some(event=>['strategy-submitting','strategy-complete','portfolio-submitting','capturing','saved'].includes(event.status));
+const api={baseline,catalog,catalogFromSetup,fields,stageSnapshot,values,dateRange,dimensions,combos,create,expected,trialPeriod,researchEnd,verify,verifySettings,verifyEvidence,manualMatch,validate,createValidator,journal,transition,result,decisions,nextTrial,validation,restored,deletionReason,active,waitingForResult,trialDeadline,timeoutWarning,clone,editableDraft,canRetryUnsubmitted};
 if(typeof module!=='undefined')module.exports=api;root.VaultExperiments=api;
 })(typeof window!=='undefined'?window:globalThis);

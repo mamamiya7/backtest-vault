@@ -211,6 +211,14 @@ stateDiagram-v2
 
 The background worker serializes commands. A persisted lease ties one trial to one tab and document session. Before each source submission, the journal records the intent. Read-back checks cover every captured value and checkbox, not only the varied fields. Manual changes, an unexpected layout, a missing dialog or a rejected source calculation stop the experiment.
 
+Use **Do later** beside a queued trial to hold it. **Add to end of queue** puts it behind existing trials. A paused study waits for **Resume tests**. If only held trials remain, Vault pauses without declaring the study complete.
+
+During strategy processing, **Skip for now** asks before stopping the active RZone backtest. Partial progress is lost. Vault sends one cancellation request and waits for the original form to return to idle. If it cannot confirm the stop, the study pauses for review. Once portfolio processing or report capture begins, Vault protects that work and removes the skip control. Returning a stopped trial to the queue runs it from the beginning.
+
+If you saved a report manually after an interruption, **Link saved report** appears for a single matching capture. Vault checks the trial settings, submission timing, complete trade count and six charts. It keeps the existing report ID and records that you linked it manually. Confirm the saved count before resuming.
+
+During strategy processing, Vault checks RZone’s stock counter on the existing connection. With a 20-minute limit, an increase in the final three minutes resets the timer to 20 minutes without restarting the trial. This can repeat while the same batch advances. The study journal records each reset. The first reading, an unchanged count, a different total, a completed batch or an estimated finish time alone cannot extend the deadline. If progress stalls, the usual warning still offers a manual reset. Choosing **Keep current timeout** prevents automatic extensions for that deadline.
+
 The existing saver still snapshots settings at the two submission clicks. A fresh strategy lifecycle requires the old completion marker to clear, the running control to appear, and the running state to end before completion is accepted. A report already present before portfolio submission cannot be attached to that new submission. Missing observations stop execution for review rather than assuming a quick response was valid.
 
 The runner checks the frozen settings against its plan, uses the preassigned run ID, and captures all pages and six charts. Each real trial records its source document session, strategy/portfolio submission IDs, and observed submission, running, completion, report and capture times. Expand **Execution evidence** in the experiment to inspect this receipt and the trial journal. These timestamps describe observations in the browser, not independently attested server timing.

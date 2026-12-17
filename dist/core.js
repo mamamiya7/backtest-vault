@@ -77,7 +77,43 @@
     }
     return [...new Set(issues)];
   }
-  const api = {clean, number, csv, metrics, details, validate, safeSvg, assessment};
+  // Guidance never initiates a retry. Only the runner's submission history
+  // determines whether a trial can safely be returned to the queue.
+  function recoveryGuide(stage,message=''){
+    const reconnect='Only if the runner stays disconnected and RZone is idle with no unsaved result, refresh RZone and reopen Momentum Trading BackTesting. Then select that tab in Vault and choose Resume tests.';
+    const guide=(next,...steps)=>({next,steps});
+    if(stage==='pending')return guide('Keep this tab open. Your report is still in memory.',
+      'Choose Retry captured run. If it fails, choose Download recovery backup.',
+      'Check that the JSON file downloaded before refreshing. Import it in Vault to finish saving.');
+    if(stage==='submitted')return guide('Keep the original RZone tab open. Do not submit again.',
+      'Leave any report open. In My studies, open the interrupted study and choose Recover this trial.',
+      'Vault will check for a saved result or reconnect to the original submission. If recovery fails, save a copy of any open report before leaving the tab.');
+    if(stage==='setup')return guide('No strategy was submitted. Return this trial to the queue in Vault.',
+      /Market Trend Filter/i.test(message)?'Check the Market Trend Filter for a validation message. Correct any invalid settings before retrying. Close the filter dialog if it is still open.':'Check the reported setting in RZone and close any remaining setup dialog.',
+      'In My studies, choose Return trial to queue, then Resume tests. Previously saved trials stay saved.',reconnect);
+    if(stage==='saved')return guide('Trial saved. Close any remaining report or portfolio dialog.',
+      'If RZone is already clear, return to My studies. Choose Reconnect and resume for the next queued trial. Do not save the same report again.');
+    if(stage==='resume'){
+      if(/pending|open report|awaiting|already running|still owns|interrupted trial/i.test(message)&&!/runner stopped/i.test(message))
+        return guide('Check the existing RZone tab before continuing.',
+          'Let any running test finish. Keep an unsaved report open and use Recover this trial in Vault if offered.',
+          'Close only finished dialogs after the report is safe. Then choose Resume tests.');
+      if(!/runner stopped|not responding|disconnected|connect a ready|backtesting form|source no longer ready/i.test(message))return null;
+      return guide('Open RZone to check the connection, then return here to resume.',
+        'Open RZone only brings the tab forward. Check that Momentum Trading BackTesting is open and signed in.',
+        'Preserve any open report first. Select the ready tab in Vault and choose Resume tests.',reconnect);
+    }
+    if(stage==='open')return guide('Open Backtest Vault from the Chrome extensions menu.',
+      'Check My studies or the run library before repeating a test. If a study was interrupted, keep its original RZone tab open for recovery.');
+    if(stage==='missing')return guide('Check the portfolio report before saving.',
+      'For a manual test, wait for BackTest Completed, then choose Portfolio Testing and run the portfolio step once.',
+      'With the finished report open, choose Save backtest. If you already saved it, choose Open vault instead.');
+    if(stage==='report')return guide('Keep the report open until the save is confirmed.',
+      'Wait for every report tab to finish loading. Check the run library before trying Save backtest again.',
+      'If the extension disconnected, preserve the report before refreshing. Reloading can lose the connection to the original settings.');
+    return null;
+  }
+  const api = {clean, number, csv, metrics, details, validate, safeSvg, assessment, recoveryGuide};
   if (typeof module !== 'undefined') module.exports = api;
   root.Vault = api;
 })(typeof window !== 'undefined' ? window : globalThis);

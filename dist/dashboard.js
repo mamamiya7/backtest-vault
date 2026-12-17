@@ -138,7 +138,18 @@ async function showIntelligence(chosen){returnStudyId=null;markNavigation('analy
 $('analyze').onclick=()=>showIntelligence();
 
 async function showLibrary(){window.VaultExperimentsUI?.dispose();returnStudyId=null;markNavigation(null);await refresh();document.body.classList.remove('analysis-mode');if(runs.length)openRun(runs.find(r=>r.id===selectedId)||runs[0],true);else{$('detail').innerHTML=libraryEmpty;$('empty-new-test').onclick=()=>showExperiments(null,true);$('empty-import').onclick=()=>$('import').click();}window.scrollTo?.({top:0});}
-async function showExperiments(baselineRun,startNew=false,studyId=null){try{await refresh();returnStudyId=null;markNavigation(startNew?'new-test':'experiments');document.body.classList.add('analysis-mode');revokeCharts();isComparing=false;await window.VaultExperimentsUI.render({target:$('detail'),store:S,runs,onOpen:(r,id)=>{returnStudyId=id;openRun(r,true);},onExit:()=>showLibrary(),onNotice:note,table,download,baselineRun,startNew,studyId});$('detail').focus({preventScroll:true});$('detail').scrollIntoView({block:'start'});}catch(e){note('Studies could not be opened: '+e.message,true);}}
+async function showExperiments(baselineRun,startNew=false,studyId=null){
+ if(baselineRun?.parameters?.strategy?.auxiliarySettingsUncaptured){
+  note('This report is saved, but its Market Trend Filter settings are missing. Choose another report to copy settings or open My studies to resume an existing study.',true);
+  $('notice').scrollIntoView({block:'nearest'});return;
+ }
+ try{
+  await refresh();returnStudyId=null;markNavigation(startNew?'new-test':'experiments');document.body.classList.add('analysis-mode');revokeCharts();isComparing=false;
+  await window.VaultExperimentsUI.render({target:$('detail'),store:S,runs,onOpen:(r,id)=>{returnStudyId=id;openRun(r,true);},onExit:()=>showLibrary(),onNotice:note,table,download,baselineRun,startNew,studyId});
+  if($('notice').classList.contains('error'))note('');
+  $('detail').focus({preventScroll:true});$('detail').scrollIntoView({block:'start'});
+ }catch(e){note((baselineRun?'Could not copy these settings: ':'Studies could not be opened: ')+e.message,true);}
+}
 document.querySelector('.brand').onclick=event=>{event.preventDefault();void showExperiments();};
 if($('experiments'))$('experiments').onclick=()=>showExperiments();
 if($('new-test'))$('new-test').onclick=()=>showExperiments(null,true);

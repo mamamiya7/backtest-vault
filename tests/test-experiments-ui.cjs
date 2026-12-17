@@ -27,11 +27,18 @@ function currentJourney(document,expected){
 }
 async function journeyStateTests(){
  const dom=new JSDOM('<main></main>',{runScripts:'outside-only',url:'chrome-extension://test-extension/index.html'}),w=dom.window,d=w.document,commands=[],scrolled=[];
- w.structuredClone=structuredClone;w.setInterval=()=>1;w.clearInterval=()=>{};w.HTMLElement.prototype.scrollIntoView=function(){scrolled.push(this);};
+ let refreshStudy;
+ w.structuredClone=structuredClone;w.setInterval=fn=>{refreshStudy=fn;return 1;};w.clearInterval=()=>{};w.HTMLElement.prototype.scrollIntoView=function(){scrolled.push(this);};
  for(const file of files.filter(file=>!['storage.js','dashboard.js'].includes(file)))w.eval(fs.readFileSync(path.join(base,file),'utf8'));
  const E=w.VaultExperiments,baseline=E.baseline(w.VaultDemo.create()[0]);baseline.demo=false;
  let plan;w.chrome={runtime:{sendMessage:async message=>{
   commands.push(message.action);
+  if(['defer','enqueue','stop-for-later'].includes(message.action)){
+   const t=plan.trials.find(t=>t.id===message.trialId);
+   if(message.action==='stop-for-later')t.execution.deferRequested=true;
+   else t.status=message.action==='enqueue'?'queued':'deferred';
+   plan.revision++;return {ok:true};
+  }
   if(message.action==='extend-timeout'){
    const trial=plan.trials[0];assert.equal(message.trialId,trial.id);assert.equal(message.deadlineAt,E.trialDeadline(plan,trial));
    trial.execution.deadlineAt=w.Date.now()+plan.timeoutMinutes*60000;return {ok:true,deadlineAt:trial.execution.deadlineAt};
@@ -52,13 +59,38 @@ async function journeyStateTests(){
   const prompt=d.querySelector('[data-timeout]');assert.ok(prompt?.open,'The study list can show the warning for an active trial');
   assert.match(prompt.textContent,/Trial 1 of 1/);[...prompt.querySelectorAll('button')].find(node=>node.textContent==='Reset to 20 min').click();await tick();
   assert.equal(d.querySelector('[data-timeout]'),null);assert.ok(commands.includes('extend-timeout'));assert.match(d.querySelector('.notice').textContent,/timeout extended/);
+  d.querySelector('.experiment-card').click();
+  const transport=()=>d.querySelector('[data-trial-control="1"]');
+  assert.match(transport().title,/Skip for now/);
+  w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
+  w.HTMLDialogElement.prototype.close=function(){this.remove();};
+  transport().click();d.querySelector('dialog button').click();assert.ok(!commands.includes('stop-for-later'));
+  transport().click();d.querySelector('dialog .primary').click();await tick();
+  assert.ok(commands.includes('stop-for-later'));assert.ok(transport().disabled);
   for(const [status,trialStatus,stage] of states){
    plan=E.create({id:'journey-state',name:'A saved study',baseline,dimensions:[{key:'momentum.period.1',values:'180'}]});plan.status=status;plan.trials[0].status=trialStatus;
    if(trialStatus==='uncertain')plan.trials[0].error='The source reply was interrupted.';
    const original=JSON.stringify(plan);await w.VaultExperimentsUI.render({target:d.querySelector('main'),store,runs:[],onOpen:()=>{throw Error('Progress must not open a fabricated result');},onExit:()=>{},table:()=>d.createElement('table'),download:()=>{}});
    d.querySelector('.experiment-card').click();const journey=currentJourney(d,stage),commandCount=commands.length;
    journey.querySelectorAll('li').forEach(node=>node.click());await tick();assert.equal(commands.length,commandCount,'Progress clicks only describe the current state');assert.equal(JSON.stringify(plan),original,'Journey rendering cannot change the saved study');
+   if(status==='running'){
+    const summary=d.querySelector('.trial-values summary');summary.click();summary.focus();
+    assert.equal(d.activeElement,summary);
+    plan.status='paused';plan.trials[0].status='saved';
+    await refreshStudy();
+    assert.match(d.querySelector('.experiment-hero').textContent,/PAUSED/);
+    assert.equal(d.activeElement,d.querySelector('.trial-values summary'));
+    assert.ok(d.activeElement.parentElement.open);
+   }
+   if(status==='draft'){
+    assert.match(transport().title,/Do later/);transport().click();await tick();
+    assert.match(transport().title,/Add to end/);assert.match(d.querySelector('.experiment-hero').textContent,/1 for later/);
+    transport().click();await tick();assert.match(transport().title,/Do later/);
+    assert.equal(commands.includes('start'),false);
+   }
    if(status==='needs-review'){
+    const guide=d.querySelector('.vault-recovery');assert.ok(guide);
+    assert.match(guide.textContent,/Keep the original RZone tab open/);assert.doesNotMatch(guide.textContent,/refresh/i);
     const recover=[...d.querySelectorAll('button')].find(node=>node.textContent==='Recover this trial');
     assert.ok(recover);recover.click();assert.equal(recover.disabled,true);await tick();
     assert.equal(commands.at(-1),'recover');assert.match(d.querySelector('.experiment-review [role="alert"]').textContent,/original RZone tab/);
@@ -840,13 +872,41 @@ async function lowerSettingsVariationTests(){
   review(d);assert.match(d.querySelector('.source-review-scope').textContent,/2 date ranges.*Multiple amounts/);assert.match(d.querySelector('.source-review-variations').textContent,/1 Jan 2023.*31 Dec 2023.*1 Jan 2024.*31 Dec 2024/);assert.match(d.querySelector('.source-review-variations').textContent,/1,00,000\.00.*2,00,000\.00/);const budget=[...d.querySelectorAll('.source-review-form label')].find(n=>n.firstChild.textContent==='Maximum runs').querySelector('input');budget.value='64';budget.dispatchEvent(new w.Event('input'));assert.match(d.querySelector('.experiment-preview').textContent,/64 planned tests/);assert.equal(plans.length,0,'Editing and reviewing date ranges never creates a study');click('Run 64 tests');await tick();assert.equal(plans.length,1);assert.equal(plans[0].trials.length,64);assert.deepEqual([...plans[0].dimensions.find(n=>n.key==='execution.period').values],['2023-01-01/2023-12-31','2024-01-01/2024-12-31']);assert.ok(!plans[0].dimensions.some(n=>['execution.from','execution.to'].includes(n.key)));for(const trial of plans[0].trials){const period=w.VaultExperiments.trialPeriod(plans[0],trial),expected=w.VaultExperiments.expected(plans[0],trial);assert.equal(period.from.slice(0,4),period.to.slice(0,4),'No unintended cross-year range is generated');assert.equal(expected.parameters.strategy.execution.fields[1].value,period.from);assert.equal(expected.parameters.strategy.execution.fields[2].value,period.to);}assert.deepEqual(commands.filter(m=>['create','start'].includes(m.action)).map(m=>m.action),['create','start']);
  }finally{w.VaultExperimentsUI.dispose();dom.window.close();}
 }
+async function resumeFeedbackTest(){
+ const dom=new JSDOM('<main></main>',{runScripts:'outside-only',url:'chrome-extension://test-extension/index.html'}),w=dom.window,d=w.document;
+ w.structuredClone=structuredClone;
+ try{
+  for(const file of files.filter(file=>!['storage.js','dashboard.js'].includes(file)))w.eval(fs.readFileSync(path.join(base,file),'utf8'));
+  const E=w.VaultExperiments,baseline=w.VaultDemo.create()[0];baseline.demo=false;
+  const study=E.create({id:'resume-feedback',name:'Resume test',baseline:E.baseline(baseline),dimensions:[{key:'momentum.period.1',values:[126,252]}]});
+  study.status='paused';
+  w.chrome={runtime:{sendMessage:async m=>m.action==='list'?{ok:true,localSetup:true,experiments:[study],tabs:[{id:9,chart:'Candle',ready:true}]}:{ok:false,error:'RZone runner stopped.'}}};
+  await w.VaultExperimentsUI.render({target:d.querySelector('main'),store:{demo:false,all:async()=>[],allBenchmarks:async()=>[]},runs:[],onOpen(){},onExit(){},table:()=>d.createElement('table'),download(){}});
+  d.querySelector('.experiment-card').click();
+  const resume=[...d.querySelectorAll('button')].find(b=>b.textContent==='Resume tests');
+  assert.equal(d.querySelector('.vault-recovery'),null);
+  resume.click();await tick();
+  assert.equal(resume.disabled,false);
+  const alert=resume.parentElement.querySelector('[role="alert"]');
+  assert.equal(alert.hidden,false);assert.match(alert.textContent,/RZone runner stopped/);
+  assert.match(alert.textContent,/Open RZone only brings the tab forward/);
+  assert.match(alert.textContent,/no unsaved result/);
+  assert.equal(alert.querySelector('details').open,false);
+ }finally{w.VaultExperimentsUI.dispose();dom.window.close();}
+}
 async function conditionGroupTests(){
+ await resumeFeedbackTest();
  const dom=new JSDOM('<main></main><button id="outside">Outside</button>',{runScripts:'outside-only',url:'http://localhost/?demo=1'}),w=dom.window,d=w.document;let poll,reads=0,hold=false,release;w.structuredClone=structuredClone;w.setInterval=fn=>{poll=fn;return 1;};w.clearInterval=()=>{};
  for(const file of ['core.js','presentation.js','intelligence.js','demo.js','source-layouts.js','setup.js','experiments.js','date-range.js','workspace-motion.js','experiments-ui.js'])w.eval(fs.readFileSync(path.join(base,file),'utf8'));
  const template=w.VaultSetup.demoTemplate(),config=w.VaultSetup.defaults(template);config['execution.from']='2023-01-01';config['execution.to']='2025-12-31';const baseline=w.VaultSetup.configToBaseline(config,template,{id:'conditions-base',name:'Conditions',demo:true}),plan=w.VaultExperiments.create({id:'conditions',name:'Different periods',baseline,dimensions:[{key:'execution.from',values:['2023-01-01','2024-01-01']},{key:'momentum.period.1',values:[126,252]}],objective:'returns',minTrades:0,ceiling:100}),runs=plan.trials.map(trial=>{const run=w.VaultDemo.createTrial(plan,trial);trial.status='saved';return run;});plan.status='complete';const store={demo:true,all:async()=>runs,allBenchmarks:async()=>[],allExperiments:async()=>{reads++;const snapshot=structuredClone([plan]);return hold?new Promise(resolve=>{release=()=>{hold=false;resolve(snapshot);};}):snapshot;}};
  try{
   const decisions=w.VaultExperiments.decisions(plan,runs);assert.equal(decisions.grouped,true);assert.equal(decisions.groups.length,2);assert.equal(decisions.leader,null);
   await w.VaultExperimentsUI.render({target:d.querySelector('main'),store,runs,onOpen:()=>{},onExit:()=>{},table:()=>d.createElement('table'),download:()=>{}});d.querySelector('.experiment-card').click();const picker=d.querySelector('[aria-label="Compare matching conditions"]');assert.ok(picker);assert.equal(picker.options.length,3);assert.equal(d.querySelectorAll('.study-results-table tbody tr').length,plan.trials.length);assert.match(d.querySelector('.experiment-evidence').textContent,/matching universes, timeframes, dates and portfolio settings/);
+  const names=[...d.querySelectorAll('.trial-values summary')];
+  assert.equal(new Set(names.map(n=>n.textContent)).size,plan.trials.length);
+  assert.match(names[0].title,/Reference trial/);
+  assert.match(names.at(-1).title,/Changes from Trial 1.*126 → 252/s);
+  names.at(-1).click();assert.ok(names.at(-1).parentNode.open);
   for(const group of decisions.groups){const select=d.querySelector('[aria-label="Compare matching conditions"]');select.value=group.key;select.dispatchEvent(new w.Event('change'));const expected=[...group.items].map(x=>'Trial '+x.trial.ordinal).sort();assert.deepEqual([...d.querySelectorAll('.study-results-table tbody th')].map(n=>n.firstChild.textContent).sort(),expected,'The selected cohort filters the consolidated table');const candidates=d.querySelector('.experiment-validation select');assert.ok(candidates);assert.deepEqual([...candidates.options].map(n=>n.value),[...group.eligible].map(x=>x.trial.id),'Validation candidates stay inside the selected group');}
   plan.trials.forEach((trial,i)=>{if(i%2===0)trial.status='skipped';});await w.VaultExperimentsUI.render({target:d.querySelector('main'),store,runs,onOpen:()=>{},onExit:()=>{},table:()=>d.createElement('table'),download:()=>{}});d.querySelector('.experiment-card').click();const singleton=d.querySelector('[aria-label="Compare matching conditions"]');singleton.value=singleton.options[1].value;singleton.dispatchEvent(new w.Event('change'));assert.equal(d.querySelectorAll('.study-results-table tbody tr').length,1);assert.equal(d.querySelector('.study-results-table tbody th small'),null,'A singleton matched group remains unranked');assert.equal(d.querySelector('.experiment-validation select').options.length,1,'An unranked singleton can still be inspected and selected explicitly');assert.equal(d.querySelector('.experiment-validation input[type=date]').min,'2026-01-01','Validation begins after the full research period');
   const [from,to]=d.querySelectorAll('.experiment-validation input[type=date]'),chooseDates=d.querySelector('.experiment-validation .vault-date-range-trigger');from.value='2026-06-01';from.dispatchEvent(new w.Event('input',{bubbles:true}));chooseDates.click();

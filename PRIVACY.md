@@ -16,6 +16,8 @@ Research reports and plans are generated/stored locally. Users choose whether to
 
 The extension stores captured reports in Chrome local extension storage. The standalone viewer uses its own IndexedDB database on the current browser origin. Reports can include strategy settings, dates, universe names, trades, charts, run names, and research notes. Local data is not an independent backup.
 
+Vault uses Chrome's offscreen permission to generate short completion sounds locally while the window is minimized. The audio page receives only the sound type. It uses no microphone or remote audio files. Your sound preference stays in local extension storage.
+
 **Back up all** and **Export run** download JSON files. CSV and SVG exports download only the requested view. These files are not uploaded by Vault. Users control any later sharing.
 
 When an extension storage write fails, the captured run remains temporarily in the content script's memory. **Download recovery backup** exports only that run to a local JSON file. It is lost from memory when the page closes or refreshes, and it is never silently stored in Definedge's page storage.

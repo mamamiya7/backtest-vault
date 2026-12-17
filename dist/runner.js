@@ -69,6 +69,22 @@ async function close(p,until=Infinity){
   await delay(250);
  }
 }
+async function closeSavedDialog(dialog){
+ try{await close(dialog);}
+ catch(error){
+  // The report is already written. Allow the native close animation to
+  // settle without clicking again or touching any other dialog.
+  if(error.message!=='Source dialog did not close.')throw error;
+  C.status('Report saved. Waiting for RZone to finish closing the dialog…');
+  const until=Date.now()+20000;
+  while(dialog.isConnected&&C.visible(dialog)){
+   check();
+   if(Date.now()>=until||popups().at(-1)!==dialog)throw error;
+   await delay(500);
+  }
+  check();
+ }
+}
 async function prepare(){
  if(C.pending()||C.running()||C.awaitingResult()||workingPopups().length)throw Error('Finish or close the current RZone work first. Your report and settings were left intact.');
  if(onMomentum()&&!popups().length)return;
@@ -1030,9 +1046,41 @@ async function apply(p,e,t,stage,planned=E.expected(e,t)){
  if(['momentum','execution'].includes(stage))for(const row of stageRows(stage,p)){const nodes=inputs(p),node=nodes[row.childIndex];if(nodes[row.gateIndex]?.checked&&ruleSearch(node)){if(!expected[row.childIndex]?.value.trim())throw Error('Choose a rule before running '+ruleRowName(row)+'.');await searchRules(p,row.childIndex,expected[row.childIndex].value,{choose:true,until:Date.now()+10000});}}
  E.verify(expected,C.fields(p));
 }
+async function confirmMarketSave(filter,expected,deadline){
+ const start=Date.now(),until=Math.min(deadline,start+60000);
+ let timer,observer,notified=false;
+ try{
+  await new Promise((resolve,reject)=>{
+   function inspect(){
+    try{
+     check();
+     const validation=C.popup('Filter Validation');
+     if(validation)throw Error(/select at least one of Stop-Loss, Target, or Exit Condition/i.test(validation.textContent)?window.VaultSetup.marketTrendExitMessage:'RZone rejected the Market Trend Filter. Review the validation message in RZone.');
+     // Check the actual dialog before the clock. A background tab's next
+     // timer can run long after RZone has already dismissed the dialog.
+     if(!filter.isConnected||!C.visible(filter)){
+      const saved=C.getMarketTrend?.();
+      if(!saved)throw Error('The Market Trend Filter save was not recorded.');
+      E.verify(expected,saved.fields);
+      return resolve();
+     }
+     if(Date.now()>=until)throw Error('Vault could not confirm the Market Trend Filter save. Check the open RZone dialog. No strategy was submitted.');
+     if(!notified&&Date.now()-start>=5000){
+      notified=true;C.status('Waiting for RZone to confirm the Market Trend Filter. No strategy submitted yet.');
+     }
+    }catch(error){reject(error);}
+   }
+   observer=new MutationObserver(inspect);
+   observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class','hidden','style']});
+   timer=setInterval(inspect,500);
+   inspect();
+  });
+ }finally{observer?.disconnect();clearInterval(timer);}
+}
 async function run(job){
  const {experiment:e,trial:t,token}=job,common={id:e.id,trialId:t.id,token};
  const reattach=job.recovery;
+ let submissionPossible=!!reattach;
  const trace=reattach?recovery:{experimentId:e.id,trialId:t.id,strategyId:null,portfolioAttempted:false,portfolioId:null};
  const available=reattach&&recoveryStatus();
  const checkpoint=(stage,timing,cleanupError)=>send({...common,action:'checkpoint',stage,...(timing?{timing}:{}),...(cleanupError?{cleanupError}:{})});
@@ -1042,14 +1090,25 @@ async function run(job){
  extend.type=dismiss.type='button';extend.textContent='Reset to '+e.timeoutMinutes+' min';dismiss.textContent='Keep current timeout';dismiss.className='secondary';
  warning.append(message,extend,dismiss);C.addControl(warning);
  let dismissedDeadline;
- dismiss.onclick=()=>{dismissedDeadline=deadline;warning.hidden=true;};
+ dismiss.onclick=()=>{
+  dismissedDeadline=deadline;warning.hidden=true;
+  void send({...common,action:'keep-timeout',deadlineAt:deadline}).catch(error=>{
+   dismissedDeadline=undefined;C.status(error.message);
+  });
+ };
  extend.onclick=async()=>{
   extend.disabled=true;
   try{const reply=await send({...common,action:'extend-timeout',deadlineAt:deadline});deadline=Math.max(deadline,reply.deadlineAt);warning.hidden=true;C.status('Trial '+t.ordinal+' timeout extended. Waiting for RZone.');}
   catch(error){C.status(error.message);}
   finally{extend.disabled=false;}
  };
- activeTimeout={trialId:t.id,update:time=>{if(Number.isSafeInteger(time)&&time>deadline)deadline=time;}};
+ let stopForLater=false;
+ activeTimeout={trialId:t.id,requestStop:key=>{if(key===token)stopForLater=true;},update:(time,automatic,kept)=>{
+  if(kept&&time===deadline){dismissedDeadline=time;warning.hidden=true;}
+  if(!Number.isSafeInteger(time)||time<=deadline)return;
+  deadline=time;warning.hidden=true;
+  if(automatic&&waitingForSource)C.status('Trial '+t.ordinal+' is progressing. Timer reset automatically to '+e.timeoutMinutes+' min.');
+ }};
  async function waitForReport(read,error){
   waitingForSource=true;
   try{for(;;){
@@ -1060,6 +1119,7 @@ async function run(job){
     if(Date.now()>=deadline)throw Error(error);
    }
    const result=read();if(result)return result;
+   if(stopForLater&&activeTimeout.progress&&C.running())return null;
    warning.hidden=deadline===dismissedDeadline||!E.timeoutWarning(e,deadline,Date.now());
    await delay(250);
   }}finally{waitingForSource=false;warning.hidden=true;}
@@ -1088,17 +1148,13 @@ async function run(job){
   if(marketLayout){
    const filter=await openMarketFilter(Math.min(deadline,Date.now()+10000));await apply(filter,e,t,'marketFilter',planned);
    E.verify(marketFields,C.fields(filter));ownClick(button(filter,/^Save$/i));
-   await wait(()=>{
-    const validation=C.popup('Filter Validation');
-    if(validation)throw Error(/select at least one of Stop-Loss, Target, or Exit Condition/i.test(validation.textContent)?window.VaultSetup.marketTrendExitMessage:'RZone rejected the Market Trend Filter. Review the validation message in RZone.');
-    return !filter.isConnected||!C.visible(filter);
-   },Math.min(deadline,Date.now()+5000),'RZone did not save the Market Trend Filter settings.');
-   const savedFilter=C.getMarketTrend?.();if(!savedFilter)throw Error('The Market Trend Filter save was not recorded.');E.verify(marketFields,savedFilter.fields);
+   await confirmMarketSave(filter,marketFields,deadline);
   }
   button(C.main(),/^BackTest$/i).click();
   setup=await wait(()=>C.popup('Momentum Trading BackTest'),Math.min(deadline,Date.now()+10000),'Momentum settings did not open.');
   await apply(setup,e,t,'execution',planned);
   E.verify(E.fields(planned,'momentum'),C.fields(C.main()));
+  submissionPossible=true;
   await checkpoint('strategy-submitting'); // Persist the intent before a source side effect.
   const previous=C.getStrategy()?.id;button(setup,/^Backtest$/i).click();
   submitted=C.getStrategy();
@@ -1121,10 +1177,44 @@ async function run(job){
   };
   const startDeadline=Math.min(deadline,Date.now()+60000);
   await wait(()=>readSubmission()?.startedAt,startDeadline,'Definedge did not confirm that the strategy started. Check RZone for a result before retrying.');
+  activeTimeout.progress=()=>{
+   if(!waitingForSource||interrupted||dismissedDeadline===deadline)return null;
+   const sample=C.stockProgress(submitted.id);
+   return sample&&{...sample,trialId:t.id,token};
+  };
   const completed=await waitForReport(()=>{
    const strategy=readSubmission();
    return strategy?.completed&&strategy.startedAt&&strategy.completedAt?strategy:null;
   },'Definedge started the strategy, but Vault could not confirm completion before the trial timed out.');
+  activeTimeout.progress=null;
+  if(!completed){
+   // Only the original live strategy can be stopped. Never send a second
+   // click if RZone fails to acknowledge the first one.
+   check();
+   const root=C.main(),current=readSubmission();
+   if(current?.id!==submitted.id||current.completed||!C.running()||C.getPortfolio()||C.pending())throw Error('The strategy changed before it could be stopped.');
+   const cancel=button(root,/^Cancel BackTest$/i);
+   C.status('Stopping trial '+t.ordinal+' in RZone…');
+   cancel.click();
+   let idleSince=0;
+   await wait(()=>{
+    check();
+    const state=readSubmission();
+    if(C.main()!==root||!state||state.completed||C.getPortfolio()||C.popup('Portfolio Backtesting Report'))throw Error('RZone may have finished while stopping. Review the original result.');
+    const idle=!C.running()&&!/\bProcessing\s+[\d,]+\s*\//i.test(root.innerText)&&[...root.querySelectorAll('button')].some(b=>C.visible(b)&&!b.disabled&&/^BackTest$/i.test(V.clean(b.textContent)));
+    if(!idle){idleSince=0;return false;}
+    idleSince ||= Date.now();
+    return Date.now()-idleSince>=1500;
+   },Math.min(deadline,Date.now()+15000),'RZone did not confirm the stop. Check the original tab before continuing.');
+   if(C.visible(setup))await close(setup);
+   check();
+   if(popups().length||C.main()!==root)throw Error('Check the open RZone dialog before continuing.');
+   C.clearStoppedStrategy(submitted.id);
+   const stopped=await send({...common,action:'stopped-for-later'});
+   recovery=null;continueQueue=stopped.status==='running';
+   C.status('Trial '+t.ordinal+' set aside. It will start from the beginning when you add it back.');
+   return;
+  }
   let portfolio=C.popup('Portfolio Backtesting'),submittedPortfolio;
   if(reattach?.portfolioId)submittedPortfolio=C.getPortfolio();
   else{
@@ -1171,15 +1261,28 @@ async function run(job){
   C.status('Report written. Closing RZone dialogs…');
   const closeStarted=performance.now();
   let cleanupError;
-  try{await close(report);if(C.visible(portfolio))await close(portfolio);}
+  try{
+   await closeSavedDialog(report);
+   if(C.visible(portfolio))await closeSavedDialog(portfolio);
+   if(popups().length)throw Error('Another RZone dialog is open.');
+  }
   catch(error){cleanupError=error.message||'RZone dialog cleanup was interrupted.';}
   timing.close=Math.round(performance.now()-closeStarted);
   C.status('Confirming the saved trial…');
   const saved=await checkpoint('saved',timing,cleanupError);
   continueQueue=saved.status==='running';
   recovery=null;
-  C.status('Trial '+t.ordinal+' saved. '+(cleanupError?'Close any remaining RZone dialogs.':'The study is '+saved.status+'.'));
- }catch(error){failed=true;C.status('Experiment stopped: '+error.message);try{await send({...common,action:'fail',error:error.message});}catch{/* Durable lease prevents replay if the worker is unreachable. */}}
+  C.status('Trial '+t.ordinal+' saved. '+(cleanupError?'RZone cleanup paused. '+cleanupError:'The study is '+saved.status+'.'),cleanupError?'saved':null);
+ }catch(error){
+  failed=true;
+  C.status('Experiment stopped: '+error.message,submissionPossible?'submitted':'setup');
+  try{
+   await send({...common,action:'fail',error:error.message});
+   // The coordinator now holds the trial for review. Keep its recovery
+   // evidence, but do not permanently disable this document after review.
+   failed=false;
+  }catch{/* Keep the local stop if the worker did not confirm the interruption. */}
+ }
  finally{warning.remove();activeTimeout=null;active=false;if(continueQueue&&!interrupted)void tick();}
 }
 const sourceControl='button,a,input,select,textarea,label,summary,[onclick],[contenteditable],[tabindex],[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],.ind-list li[sbid]';
@@ -1197,7 +1300,15 @@ for(const type of ['click','input','change'])document.addEventListener(type,even
  }
  if(active||configuring)interrupted=true;
 },true);
-async function tick(){if(polling)return;polling=true;try{const r=await send({action:'hello',...sourceStatus(),failed});if(activeTimeout&&r.timeout?.trialId===activeTimeout.trialId)activeTimeout.update(r.timeout.deadlineAt);if(r.id&&!active&&!configuring&&(!failed||r.recovery)){const job=await send({action:'claim',id:r.id});if(job.trial)void run(job);}}catch{/* Reload invalidates the document; do not keep sending or submit again. */failed=true;}finally{polling=false;}}
+async function tick(){
+ if(polling)return;
+ polling=true;
+ try{
+  const stockProgress=activeTimeout?.progress?.();
+  const r=await send({action:'hello',...sourceStatus(),failed,...(stockProgress?{stockProgress}:{})});
+  if(activeTimeout&&r.timeout?.trialId===activeTimeout.trialId&&r.timeout.deferToken)activeTimeout.requestStop(r.timeout.deferToken);
+  if(activeTimeout&&r.timeout?.trialId===activeTimeout.trialId)activeTimeout.update(r.timeout.deadlineAt,r.timeout.automatic,r.timeout.kept);
+  if(r.id&&!active&&!configuring&&(!failed||r.recovery)){const job=await send({action:'claim',id:r.id});if(job.trial)void run(job);}}catch{/* Reload invalidates the document; do not keep sending or submit again. */failed=true;}finally{polling=false;}}
 window.VaultRunner={get active(){return active;},apply};
 const timer=setInterval(tick,3000);void tick();window.addEventListener('pagehide',()=>{clearInterval(timer);interrupted=true;},{once:true});
 })();

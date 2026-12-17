@@ -87,6 +87,12 @@ async function coordinatorTests(){
  const warning={id,trialId:a.trial.id,deadlineAt:E.trialDeadline(plan,a.trial)};
  await assert.rejects(call('extend-timeout',warning),/window/,'An extension is only available near the deadline');
  while(time<warning.deadlineAt-30000){time+=30000;await call('hello',{...args,ready:false},source);}
+ const sample=async(done,total=223,token=args.token)=>call('hello',{...args,stockProgress:{trialId:args.trialId,token,done,total}},source);
+ for(const response of [await sample(155),await sample(155),await sample(100),await sample(156,300),await sample(156,223,'wrong'),await sample(156.5)]){
+  assert.equal(response.timeout.deadlineAt,warning.deadlineAt,'Only increasing stock counts from the same trial and batch can extend time');
+ }
+ await call('keep-timeout',warning);
+ assert.equal((await sample(157)).timeout.deadlineAt,warning.deadlineAt,'Keep current timeout overrides progress');
  await assert.rejects(call('extend-timeout',{...args,deadlineAt:warning.deadlineAt,token:'wrong'},source),/ownership/);
  const extended=await call('extend-timeout',warning);
  assert.equal(extended.deadlineAt,time+plan.timeoutMinutes*60000);
@@ -267,12 +273,63 @@ async function refreshedSourceRecoveryTests(){
  assert.equal(requeued.status,'paused');assert.equal(requeued.trials[0].id,beforeArgs.trialId);
  assert.equal(requeued.trials[0].status,'queued');assert.equal(beforeSubmit.memory['runner:lease'],null);
  await assert.rejects(beforeSubmit.call('checkpoint',{...beforeArgs,stage:'strategy-submitting'},beforeSubmit.source),/does not own|ownership/);
- const afterSubmit=await fixture(),claimedAfter=await afterSubmit.call('claim',{id:afterSubmit.plan.id,session:'original-document'},afterSubmit.source);
+ const queue=await fixture(),queueId=queue.plan.id,queueState=()=>queue.memory['experiment:'+queueId];
+ const move=(action,index)=>queue.call(action,{id:queueId,trialId:queue.plan.trials[index].id});
+ await move('defer',0);await move('defer',1);await move('enqueue',1);await move('enqueue',0);
+ assert.equal(E.nextTrial(queueState(),[]).ordinal,3);
+ await assert.rejects(move('enqueue',0),/changed/);
+ for(let i=2;i<queue.plan.trials.length;i++)await move('defer',i);
+ assert.equal(E.nextTrial(queueState(),[]).ordinal,2);
+ await move('defer',0);await move('defer',1);
+ const claimQueue=()=>queue.call('claim',{id:queueId,session:'original-document'},queue.source);
+ assert.equal((await claimQueue()).trial,null);assert.equal(queueState().status,'paused');
+ E.validate(queueState());queue.restart();
+ await move('enqueue',1);assert.equal(queueState().status,'paused');
+ await queue.call('start',{id:queueId,tabId:7});assert.equal((await claimQueue()).trial.ordinal,2);
+ await assert.rejects(move('defer',1),/changed/);
+ const afterSubmit=await fixture({dimensions:[{key:'momentum.period.1',values:'126,150,180,252'},{key:'execution.stop',values:'6,8'}]});
+ const initial=afterSubmit.memory['experiment:'+afterSubmit.plan.id];
+ assert.equal(initial.trials.length,8);
+ for(const trial of initial.trials.slice(0,2)){
+  trial.status='saved';trial.execution={claimedAt:new Date(90000).toISOString(),sourceSession:'original-document'};
+  afterSubmit.memory['run:'+trial.runId]=recordedResult(initial,trial);
+ }
+ const prior=clone(initial.trials.slice(0,2));
+ const claimedAfter=await afterSubmit.call('claim',{id:afterSubmit.plan.id,session:'original-document'},afterSubmit.source);
  const afterArgs={id:afterSubmit.plan.id,session:'original-document',trialId:claimedAfter.trial.id,token:claimedAfter.token};
  await afterSubmit.call('checkpoint',{...afterArgs,stage:'strategy-submitting'},afterSubmit.source);
  await afterSubmit.call('fail',{...afterArgs,error:'Interrupted after submission intent'},afterSubmit.source);
  await assert.rejects(afterSubmit.call('recover',afterArgs),/verify the original submission/);
- assert.equal(afterSubmit.memory['experiment:'+afterArgs.id].trials[0].status,'uncertain');
+ assert.equal(afterSubmit.memory['experiment:'+afterArgs.id].trials[2].status,'uncertain');
+ const manual=recordedResult(afterSubmit.plan,claimedAfter.trial);
+ delete manual.experiment;manual.id='d3985dd7-5596-454a-a63c-ecc127200701';manual.source='https://zone.definedgesecurities.com/index.html#research';
+ const study=afterSubmit.memory['experiment:'+afterArgs.id],interrupted=study.trials[2];
+ const submitted=interrupted.events.find(event=>event.status==='strategy-submitting');
+ const adjust=Date.parse(submitted.at)-Date.parse(manual.savedAt);
+ interrupted.execution.claimedAt=new Date(Date.parse(submitted.at)-1000).toISOString();
+ const p=manual.parameters,s=p.strategy;
+ manual.savedAt=p.reportOpenedAt=p.at=s.at=s.startedAt=s.completedAt=new Date(Date.parse(manual.savedAt)+adjust).toISOString();
+ const link={...afterArgs,manualRunId:manual.id,savedAt:manual.savedAt,strategyId:s.id,portfolioId:p.id};
+ afterSubmit.memory['run:'+manual.id]=manual;
+ const wrong=clone(manual);wrong.parameters.strategy.at=new Date(Date.parse(submitted.at)-1).toISOString();
+ assert.equal(E.manualMatch(study,interrupted,wrong),null);
+ const changed=clone(manual);E.fields(changed,'portfolio')[2].value='1234567';
+ assert.throws(()=>E.manualMatch(study,interrupted,changed));
+ assert.equal(E.manualMatch(study,interrupted,{...manual,charts:[]}),null);
+ await assert.rejects(afterSubmit.call('recover',{...link,portfolioId:'wrong'}));
+ afterSubmit.rejectWrite(true);await assert.rejects(afterSubmit.call('recover',link),/Storage unavailable/);afterSubmit.rejectWrite(false);
+ assert.equal(afterSubmit.memory['run:'+manual.id].experiment,undefined);
+ assert.equal((await afterSubmit.call('recover',link)).linked,true);
+ const linkedStudy=afterSubmit.memory['experiment:'+link.id],linkedRun=afterSubmit.memory['run:'+manual.id];
+ assert.equal(linkedStudy.status,'paused');assert.equal(linkedStudy.trials[2].runId,manual.id);
+ assert.equal(linkedRun.experiment.evidence.kind,'manual-link');assert.equal(afterSubmit.memory['run:'+link.trialId],undefined);
+ E.validate(linkedStudy);E.verifyEvidence(linkedStudy,linkedStudy.trials[2],linkedRun);
+ await assert.rejects(afterSubmit.call('recover',link),/no longer waiting/);
+ afterSubmit.restart();await afterSubmit.call('start',{id:link.id,tabId:7});
+ const following=await afterSubmit.call('claim',{id:link.id,session:'original-document'},afterSubmit.source);
+ assert.equal(following.trial.ordinal,4);
+ assert.deepEqual(linkedStudy.trials.slice(0,2),prior);
+ assert.equal(linkedStudy.trials.filter(t=>t.status==='saved').length,3);
  const unproven=await fixture(),attempt=await unproven.call('claim',{id:unproven.plan.id,session:'original-document'},unproven.source),incomplete=recordedResult(unproven.plan,attempt.trial);delete incomplete.experiment.evidence;unproven.memory['run:'+incomplete.id]=clone(incomplete);unproven.setSession('new-document');await unproven.call('hello',{session:'new-document',ready:true},unproven.source);assert.equal(unproven.memory['experiment:'+unproven.plan.id].trials[0].status,'uncertain','An unverified saved record cannot be promoted during recovery');assert.deepEqual(unproven.memory['run:'+incomplete.id],incomplete);
  // Service worker restart and another source tab are not evidence of a dead owner.
  const live=await fixture(),active=await live.call('claim',{id:live.plan.id,session:'original-document'},live.source);live.restart();const lease=clone(live.memory['runner:lease']);await live.call('hello',{session:'original-document',ready:true},live.source);await live.call('hello',{session:'another-tab',ready:true},{...live.source,tab:{id:8}});await assert.rejects(live.call('configure',{tabId:7}),/Finish or pause/);assert.equal(live.memory['experiment:'+live.plan.id].trials[0].status,'applying');assert.deepEqual(live.memory['runner:lease'],lease);

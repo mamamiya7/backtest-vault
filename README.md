@@ -247,6 +247,8 @@ For a real trial, expand **Execution evidence** to inspect submission, running, 
 
 ## Save a manually run backtest too
 
+The **Sound** menu in Vault defaults to **Every run**. A short chime marks a saved trial, and a longer chime replaces it on the last trial. For manual runs, the short sound marks strategy completion and the longer one confirms report verification. Choose **Final only** or **Off** for fewer alerts. Chrome must stay running and your computer must stay awake.
+
 Prefer working directly in RZone? The original capture workflow remains available:
 
 ```mermaid
@@ -261,6 +263,10 @@ flowchart LR
 ```
 
 Definedge calculates the backtest. Vault records the completed report and the settings submitted before it. Editing a form afterwards does not rewrite an earlier run's settings.
+
+Keep Vault active in the same RZone tab from setup through the portfolio report. The recording message appears as you edit. Drafts stay in memory in that tab and disappear on reload. Vault reads the final values again at each submission.
+
+If the Market Trend Filter is enabled and Vault has no confirmed copy, clicking **BackTest** opens the filter first. Check the settings and click **Save** to continue to the BackTest dialog. Changing the stock group alone does not require another filter save. When the portfolio report is ready, click **Save backtest** or **Open vault**. Vault cannot reconstruct a missed submission from later edits.
 
 | Inside a saved run | What you can inspect |
 | --- | --- |

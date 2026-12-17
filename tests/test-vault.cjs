@@ -39,8 +39,21 @@ d.addEventListener('click',event=>{
   const activePopup=[...d.querySelectorAll('.popupContent')].filter(e=>e.getClientRects().length).at(-1);
   if(activePopup&&!activePopup.contains(event.target)){event.preventDefault();event.stopImmediatePropagation();}
 },true);
+let progressTick;
+const interval=w.setInterval.bind(w);
+w.setInterval=(fn,ms)=>{if(ms===700)progressTick=fn;return interval(fn,ms);};
 w.eval(fs.readFileSync(path.join(base,'core.js'),'utf8'));w.eval(fs.readFileSync(path.join(base,'capture.js'),'utf8'));
 (async()=>{
+  const help=shadow.querySelector('#recovery-guide');
+  assert.equal(help.hidden,true);
+  w.VaultCapture.status('Filter save timed out','setup');
+  assert.equal(help.hidden,false);assert.match(help.textContent,/Return trial to queue/);
+  assert.equal(help.querySelector('details').open,false);
+  help.querySelector('summary').click();assert.ok(help.querySelector('details').open);
+  w.VaultCapture.status('Interrupted','submitted');
+  assert.match(help.textContent,/Recover this trial/);assert.doesNotMatch(help.textContent,/refresh|Return trial to queue/i);
+  w.VaultCapture.status('Strategy running.');
+  assert.equal(help.hidden,true);assert.equal(help.childElementCount,0);
   const execution=popup('Momentum Trading BackTest','<table><tr><td>From :</td><td><input type="date" value="2026-01-01"></td></tr><tr><td>Target:</td><td><input type="checkbox" checked><input value="3"></td></tr></table><button>BackTest</button>');
   execution.querySelector('button').click();
   const error=popup('Error','<p>Please select at least one of Stop-Loss, Target, or Exit Condition</p><button>Close</button>');
@@ -50,7 +63,18 @@ w.eval(fs.readFileSync(path.join(base,'core.js'),'utf8'));w.eval(fs.readFileSync
   shadow.querySelector('#open').click();
   assert.equal(vaultOpens,1,'Open vault must work inside the active strategy dialog after a nested error closes');
   assert.deepEqual(vaultMessages.at(-1),{type:'open-vault'},'No saved report opens the ordinary Vault.');
-  execution.querySelector('button').click();execution.remove();d.querySelector('#cancel').style.display='';await delay(800);d.querySelector('#cancel').style.display='none';d.querySelector('#completion').textContent='BackTest Completed.';await delay(800);
+  execution.querySelector('button').click();execution.remove();d.querySelector('#cancel').style.display='';await delay(800);
+  const progress=shadow.querySelector('#batch-progress'),clock=w.Date.now;
+  const started=Date.parse(w.VaultCapture.getStrategy().startedAt);
+  const tick=(seconds,n)=>{w.Date.now=()=>started+seconds*1000;d.querySelector('#completion').textContent='Processing '+n+' / 223';progressTick();};
+  tick(2,1);assert.match(progress.textContent,/Estimating/);
+  tick(212,212);assert.match(progress.textContent,/212 \/ 223 stocks · 3m 32s elapsed · About 11s left/);
+  tick(243,212);assert.match(progress.textContent,/Waiting for RZone/);
+  tick(245,223);assert.match(progress.textContent,/Finishing/);
+  tick(250,2);assert.match(progress.textContent,/Estimating/);
+  w.Date.now=clock;
+  d.querySelector('#cancel').style.display='none';d.querySelector('#completion').textContent='BackTest Completed.';await delay(800);
+  assert.ok(progress.hidden);
   const portfolio=popup('Portfolio Backtesting','<table><tr><td>Total Initial Investment :</td><td><input value="100,000"></td></tr></table><button>Backtest</button>');portfolio.querySelector('button').click();portfolio.remove();
   // Change the live setup after submission: archive must retain submitted 252.
   d.querySelector('.account-right input[value="252"]').value='120';
@@ -104,6 +128,7 @@ w.eval(fs.readFileSync(path.join(base,'core.js'),'utf8'));w.eval(fs.readFileSync
   background=false;
   assert.equal(report.querySelector('clipPath rect').getAttribute('width'),'8','Background capture must leave the source chart unchanged');
   assert.match(shadow.querySelector('#status').textContent,/Not saved to Vault.*disconnected.*Download recovery backup/);
+  assert.equal(help.hidden,false);assert.match(help.textContent,/Retry captured run/);assert.match(help.textContent,/Download recovery backup/);
   assert.doesNotMatch(shadow.querySelector('#status').textContent,/Cannot read properties/);assert.equal(Object.keys(store).length,1);
   assert.equal(shadow.querySelector('#recovery').hidden,false);assert.equal(shadow.querySelector('#save').textContent,'Retry captured run');
   const beforePending=vaultOpens;await shadow.querySelector('#open').onclick();assert.equal(vaultOpens,beforePending,'Failed pending-save retry must not leave the source report.');assert.match(shadow.querySelector('#status').textContent,/Not saved to Vault/);
@@ -130,6 +155,7 @@ w.eval(fs.readFileSync(path.join(base,'core.js'),'utf8'));w.eval(fs.readFileSync
   w.chrome={storage:{local:{set:async()=>{throw Error('QUOTA_BYTES quota exceeded');}}}};await shadow.querySelector('#save').onclick();assert.match(shadow.querySelector('#status').textContent,/Not saved.*QUOTA_BYTES/);
   shadow.querySelector('#recovery').click();assert.deepEqual(JSON.parse(await downloads.at(-1).text()).runs,recovery.runs);
   w.chrome=workingChrome;await shadow.querySelector('#open').onclick();assert.deepEqual(vaultMessages.at(-1),{type:'open-vault',runId:recovery.runs[0].id},'Open Vault retries this report using its frozen capture ID before navigating.');assert.equal(Object.keys(store).length,2);assert.deepEqual(JSON.parse(JSON.stringify(store['run:'+recovery.runs[0].id])),recovery.runs[0]);
+  assert.equal(help.hidden,true,'Successful recovery clears the failure guide');
   // After the source report closes, retry must persist the original ID/data instead of recapturing.
   w.chrome={runtime:workingChrome.runtime};await shadow.querySelector('#save').onclick();shadow.querySelector('#recovery').click();const closedRecovery=JSON.parse(await downloads.at(-1).text());
   report.remove();await delay(800);w.chrome=workingChrome;await shadow.querySelector('#save').onclick();

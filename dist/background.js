@@ -90,13 +90,41 @@ async function openVault(message){
  await chrome.tabs.create({url});
  return {ok:true};
 }
+// An extension audio document works independently of the RZone tab's visibility.
+// Never put audio startup or playback on the trial acknowledgement path.
+let openingAudio;
+async function ensureAudio(){
+ const url=chrome.runtime.getURL('chime.html');
+ const contexts=chrome.runtime.getContexts
+   ?await chrome.runtime.getContexts({contextTypes:['OFFSCREEN_DOCUMENT'],documentUrls:[url]})
+   :(await self.clients.matchAll()).filter(client=>client.url===url);
+ if(!contexts.length)await chrome.offscreen.createDocument({url:'chime.html',reasons:['AUDIO_PLAYBACK'],justification:'Play short backtest completion sounds while Vault is minimized.'});
+}
+async function chime(kind){
+ try{
+  if(!chrome.offscreen)return;
+  const {vaultChimes:mode}=await chrome.storage.local.get('vaultChimes');
+  if(mode==='off'||mode==='final'&&kind==='trial')return;
+  if(kind==='preview')kind=mode==='final'?'complete':'trial';
+  openingAudio??=ensureAudio().finally(()=>{openingAudio=null;});
+  await openingAudio;
+  await chrome.runtime.sendMessage({type:'vault-play-chime',kind});
+ }catch{/* A missing audio device must never interrupt a backtest. */}
+}
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if(message?.type==='vault-preview-chime'&&sender.id===chrome.runtime.id&&sender.url?.split(/[?#]/)[0]===chrome.runtime.getURL('index.html')){
+    void chime('preview');reply({ok:true});return false;
+  }
+  if(message?.type==='vault-manual-chime'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.url?.startsWith('https://zone.definedgesecurities.com/')&&['trial','complete'].includes(message.kind)){
+    void chime(message.kind);reply({ok:true});return false;
+  }
   if(message?.type==='vault-account'){
     const url=chrome.runtime.getURL('index.html');
     if(sender.id!==chrome.runtime.id||!(sender.url===url||sender.url?.startsWith(url+'?'))){reply({ok:false,error:'Only the Vault dashboard can access accounts.'});return false;}
     account.handle(message).then(result=>reply({ok:true,result}),error=>reply({ok:false,error:error.message}));return true;
   }
   if(message?.type==='vault-experiment'){coordinator.handle(message,sender).then(async result=>{
+    if(result.ok&&message.action==='checkpoint'&&message.stage==='saved')void chime(result.status==='complete'?'complete':'trial');
     if(result.ok&&message.action==='claim'&&result.trial)await focusTrialSource(message.id,sender.tab).catch(()=>{});
     if(result.ok&&(message.action==='fail'||message.action==='checkpoint'&&message.stage==='saved'&&result.status!=='running'))await returnFromTrial(message.id).catch(()=>{});
     if(result.ok&&(message.action==='start'||result.recovering))void chrome.tabs.sendMessage(result.tabId??message.tabId,{type:'vault-runner-wake'},{frameId:0}).catch(()=>{});

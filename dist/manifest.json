@@ -6,7 +6,8 @@
   "description": "Save momentum backtest settings, portfolio statistics, charts and trades to a local research archive.",
   "permissions": [
     "storage",
-    "unlimitedStorage"
+    "unlimitedStorage",
+    "offscreen"
   ],
   "content_scripts": [
     {

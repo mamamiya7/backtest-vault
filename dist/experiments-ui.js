@@ -23,7 +23,58 @@ const fmt=(n,percent=false,signed=false)=>P.cell(typeof n==='number'&&Number.isF
 const dateRangeText=value=>{const range=E.dateRange?.(value);if(!range)return 'Select date range';const format=date=>new Intl.DateTimeFormat('en-IN',{day:'numeric',month:'short',year:'numeric',timeZone:'UTC'}).format(new Date(date+'T00:00:00Z'));return format(range.from)+' → '+format(range.to);};
 const settingDisplay=(field,value)=>field?.type==='date-range'?dateRangeText(value):typeof value==='boolean'?(value?'On':'Off'):field?.type==='number'?P.cell(value,{kind:field.integer?'count':/%/.test(field.label||'')?'percent':'number'}).text:field?.options?.find(o=>o.value===value)?.label??String(value??'—');
 const trialSettingDisplay=(experiment,trial,field)=>{const period=E.trialPeriod(experiment,trial);return settingDisplay(field,field.key==='execution.period'?period.from+'/'+period.to:field.key==='execution.from'||field.key==='execution.to'?period[field.key.slice(10)]:trial.patch[field.key]);};
-const stateName=x=>({draft:'Ready to start',running:'Running',pausing:'Stopping after current trial',paused:'Paused',complete:'Complete','needs-review':'Needs review',queued:'Queued',applying:'Checking and applying settings','strategy-submitting':'Waiting for strategy results','strategy-complete':'Strategy completed','portfolio-submitting':'Waiting for portfolio report',capturing:'Saving report',saved:'Saved',uncertain:'Needs review',skipped:'Skipped'}[x]||x);
+const trialNames={
+ 'momentum.group':'Group','momentum.rs.benchmark':'RS benchmark','momentum.rs.rule':'RS rule',
+ 'portfolio.max-open':'Max open trades','marketFilter.index.symbol':'Trend index',
+ 'marketFilter.numerator.symbol':'Trend RS numerator','marketFilter.denominator.symbol':'Trend RS denominator'
+};
+function trialValues(e,trial,dimensions){
+ const first=e.trials[0],period=E.trialPeriod(e,trial),reference=E.trialPeriod(e,first);
+ const items=dimensions.map(field=>{
+  const value=t=>field.type==='number'?String(t.patch[field.key])+(/%/.test(field.label)?'%':''):trialSettingDisplay(e,t,field);
+  return {label:trialNames[field.key]||field.label,value:value(trial),base:value(first)};
+ });
+ const differences=items.filter(x=>x.value!==x.base).map(x=>x.label+' · '+x.base+' → '+x.value);
+ if(!dimensions.some(d=>/^execution\.(period|from|to)$/.test(d.key))&&(period.from!==reference.from||period.to!==reference.to))
+  differences.push('Dates · '+reference.from+' – '+reference.to+' → '+period.from+' – '+period.to);
+ const details=el('details',undefined,'trial-values'),summary=el('summary');
+ const lines=items.map(x=>x.label+' · '+x.value);
+ const heading=trial===first?'Reference trial':differences.length?'Changes from Trial '+first.ordinal:'Same values as Trial '+first.ordinal;
+ const context={...e.baseline.setup?.config,...trial.patch},fixed=[];
+ function include(key,label=trialNames[key]){
+  if(context[key]!=null&&context[key]!==''&&!dimensions.some(d=>d.key===key))fixed.push(label+' · '+context[key]);
+ }
+ include('momentum.chart','Entry chart');include('execution.chart','Exit chart');include('momentum.timeframe','Timeframe');
+ include('momentum.group');include('portfolio.max-open');
+ for(let i=1;i<=3;i++)if(context['momentum.strategy.'+i+'.enabled'])include('momentum.strategy.'+i+'.rule','Entry '+i);
+ if(context['execution.exit.enabled'])include('execution.exit.rule','Exit');
+ if(context['momentum.rs']){include('momentum.rs.benchmark');include('momentum.rs.rule');}
+ if(context['momentum.market-filter']){
+  include('marketFilter.chart','Trend chart');
+  if(context['marketFilter.mode']==='RS'){include('marketFilter.numerator.symbol');include('marketFilter.denominator.symbol');}
+  else include('marketFilter.index.symbol');
+  include('marketFilter.method','Trend method');
+  const method=context['marketFilter.method'];
+  if(method)include('marketFilter.'+String(method).toLowerCase().replaceAll(' ',''),method+' period');
+  include('marketFilter.action','Trend action');
+ }
+ const info=[heading,...differences,...(lines.length?['Test values',...lines]:[]),'Setup',...fixed,period.from+' – '+period.to];
+ summary.title=info.join('\n');
+ summary.setAttribute('aria-label','Trial '+trial.ordinal+'. '+lines.join(', ')+'. Show settings and differences.');
+ if(!items.length)summary.textContent='View setup';
+ for(const [i,x] of items.entries()){
+  const part=el('span',undefined,x.value!==x.base?'trial-different':'');
+  if(i)summary.append(document.createTextNode(' · '));
+  if(x.label!=='Group'&&dimensions.length>1)part.append(el('small',x.label+' '));
+  part.append(el('strong',x.value));summary.append(part);
+ }
+ details.append(summary,el('strong',heading));
+ for(const change of differences)details.append(el('div',change,'trial-different'));
+ details.append(el('strong','Setup'));
+ for(const line of [...fixed,period.from+' – '+period.to])details.append(el('div',line));
+ return details;
+}
+const stateName=x=>({draft:'Ready to start',running:'Running',pausing:'Stopping after current trial',paused:'Paused',complete:'Complete','needs-review':'Needs review',queued:'Queued',deferred:'For later',applying:'Checking and applying settings','strategy-submitting':'Waiting for strategy results','strategy-complete':'Strategy completed','portfolio-submitting':'Waiting for portfolio report',capturing:'Saving report',saved:'Saved',uncertain:'Needs review',skipped:'Skipped'}[x]||x);
 const elapsed=(from,to)=>{const start=Date.parse(from),end=Date.parse(to);if(!Number.isFinite(start)||!Number.isFinite(end)||end<start)return null;const seconds=(end-start)/1000,whole=Math.round(seconds);return seconds<60?seconds.toFixed(1)+' s':Math.floor(whole/60)+' min '+whole%60+' s';};
 
 let cleanup=()=>{};
@@ -99,21 +150,26 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
   const study=experiments.find(e=>['running','pausing'].includes(e.status)&&e.trials.some(t=>E.waitingForResult(t.status)));
   const trial=study?.trials.find(t=>E.waitingForResult(t.status)),deadlineAt=trial&&E.trialDeadline(study,trial);
   const key=trial?.id+'-'+deadlineAt;
-  if(timeoutDialog){if(timeoutDialog.dataset.timeout===key&&E.timeoutWarning(study,deadlineAt,Date.now()))return;timeoutDialog.remove();timeoutDialog=null;}
+  if(trial&&trial.execution?.keepDeadline===deadlineAt)dismissedTimeout=key;
+  if(timeoutDialog){if(dismissedTimeout!==key&&timeoutDialog.dataset.timeout===key&&E.timeoutWarning(study,deadlineAt,Date.now()))return;timeoutDialog.remove();timeoutDialog=null;}
   if(!trial||dismissedTimeout===key||!E.timeoutWarning(study,deadlineAt,Date.now())||document.querySelector('dialog[open]'))return;
   const dialog=el('dialog',undefined,'study-delete-dialog'),title=el('h3','Give this trial more time?'),actions=el('div',undefined,'study-delete-actions'),error=el('p','','notice error');
   const dismiss=()=>{dismissedTimeout=key;dialog.remove();if(timeoutDialog===dialog)timeoutDialog=null;};
   title.id='trial-timeout-title';dialog.setAttribute('aria-labelledby',title.id);dialog.dataset.timeout=key;
   dialog.oncancel=event=>{event.preventDefault();dismiss();};
   error.setAttribute('role','alert');
-  const keep=button('Keep current timeout',dismiss),extend=button('Reset to '+study.timeoutMinutes+' min',async()=>{
+  const keep=button('Keep current timeout',async()=>{
+   keep.disabled=true;
+   try{await command('keep-timeout',{id:study.id,trialId:trial.id,deadlineAt});dismiss();}
+   catch(failure){error.textContent=failure.message;keep.disabled=false;}
+  }),extend=button('Reset to '+study.timeoutMinutes+' min',async()=>{
    extend.disabled=true;
    try{await command('extend-timeout',{id:study.id,trialId:trial.id,deadlineAt});dismiss();await load();notice.textContent='Trial '+trial.ordinal+' timeout extended.';}
    catch(failure){(dialog.isConnected?error:notice).textContent=failure.message;}
    finally{extend.disabled=false;}
   },'primary');
   actions.append(keep,extend);
-  dialog.append(title,el('p',study.name+' · Trial '+trial.ordinal+' of '+study.trials.length+' is still waiting for RZone.'),error,actions);
+  dialog.append(title,el('p',study.name+' · Trial '+trial.ordinal+' of '+study.trials.length+' is still waiting for RZone. Vault extends automatically when the stock count increases. Keep current timeout turns this off for this deadline.'),error,actions);
   timeoutDialog=dialog;panel.append(dialog);if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');keep.focus();
  }
 
@@ -148,8 +204,20 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
   if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');cancel.focus();
  }
 
+ function recoveryCard(stage,message){
+  const guide=root.Vault.recoveryGuide(stage,message);
+  if(!guide)return document.createDocumentFragment();
+  const card=el('aside',undefined,'vault-recovery'),more=el('details'),steps=el('ol');
+  card.setAttribute('aria-label','Recovery help');
+  for(const step of guide.steps)steps.append(el('li',step));
+  more.append(el('summary','How to recover'),steps);
+  card.append(el('strong',guide.next),more);
+  return card;
+ }
  function sourceControls(id,state,cleanup){
   const picker=select([['','Select RZone tab']]),help=el('p','','mini');
+  const error=el('div','','notice error');
+  error.setAttribute('role','alert');error.hidden=true;
   let starting=false;
   picker.setAttribute('aria-label','RZone tab');picker.dataset.rzone='true';help.setAttribute('role','status');
   const ready=t=>t.ready&&(localSetup||t.chart==='Candle');
@@ -157,9 +225,17 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
   const start=button(cleanup?'Reconnect and resume':state==='draft'?'Run '+remaining+' '+(remaining===1?'test':'tests'):'Resume tests',()=>action(async()=>{
    if(starting)return;
    const tab=tabs.find(t=>String(t.id)===picker.value);
-   if(!localSetup&&(!tab||!ready(tab)))throw Error('Connect a ready RZone backtesting tab first.');
+   error.hidden=true;error.textContent='';
    starting=true;start.disabled=true;help.hidden=false;help.textContent='Connecting to RZone…';
-   try{await command('start',{id,tabId:tab?.id,autoSelect:localSetup});await load();detail(id);}finally{starting=false;if(start.isConnected)refreshSource();}
+   try{
+    if(!localSetup&&(!tab||!ready(tab)))throw Error('Connect a ready RZone backtesting tab first.');
+    await command('start',{id,tabId:tab?.id,autoSelect:localSetup});await load();detail(id);
+   }catch(failure){
+    if(!localSetup)throw failure;
+    error.textContent=failure.message;error.hidden=false;
+    error.append(recoveryCard('resume',failure.message));
+    error.scrollIntoView?.({block:'nearest'});
+   }finally{starting=false;if(start.isConnected)refreshSource();}
   }),'primary');
   function sync(){
    if(starting)return;
@@ -175,10 +251,10 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
    }
    const target=tabs.find(t=>String(t.id)===picker.value);start.disabled=!localSetup&&(!target||!ready(target));
    help.textContent=target?(target.reason||(!ready(target)?'Open a supported RZone backtesting form.':'')):chosen?'RZone is not responding. Open its tab to reconnect.':'Open RZone Momentum BackTesting and close any report or settings dialogs.';
-   help.hidden=!help.textContent;
+   help.hidden=!help.textContent||!error.hidden;
   }
-  picker.onchange=()=>{sourceChoices.set(id,picker.value);sync();};picker.onblur=sync;refreshSource=sync;sync();
-  return [picker,start,help,...(localSetup?[button('Open RZone',()=>action(()=>command('open-source')),'quiet')]:[])];
+  picker.onchange=()=>{sourceChoices.set(id,picker.value);error.hidden=true;sync();};picker.onblur=sync;refreshSource=sync;sync();
+  return [picker,start,help,error,...(localSetup?[button('Open RZone',()=>action(()=>command('open-source')),'quiet')]:[])];
  }
 
  function heading(title,back){const h=el('div',undefined,'comparison-intro journey-heading');const text=el('div');if(back){const crumb=el('div',undefined,'study-breadcrumb');crumb.append(button('My studies',()=>list(),'quiet'),el('span',wizard?' / New test':' / Study'));text.append(crumb);}text.append(el('h2',title));h.append(text);if(!back)h.append(button('Run library',onExit,'quiet'));return h;}
@@ -947,7 +1023,11 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
   const footer=el('div',undefined,'source-dialog-footer'),preview=el('div',undefined,'experiment-preview'),status=el('p','','notice'),actions=el('div',undefined,'source-dialog-actions'),run=button('Run test',()=>{},'primary');
   status.setAttribute('role','status');status.setAttribute('aria-live','polite');status.hidden=true;
   const open=button('Open RZone',()=>void openRunSource(),'quiet');open.hidden=true;
-  const showStatus=(message,failed=false)=>{status.textContent=message;status.className=failed?'notice error':'notice';status.hidden=!message;};
+  const showStatus=(message,failed=false)=>{
+   if(status.nextElementSibling?.matches('.vault-recovery'))status.nextElementSibling.remove();
+   status.textContent=message;status.className=failed?'notice error':'notice';status.hidden=!message;
+   if(failed)status.after(recoveryCard('resume',message));
+  };
   async function openRunSource(){
    open.disabled=true;
    try{await command('open-source');}
@@ -1098,7 +1178,7 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
    dialog.addEventListener('close',()=>dialog.remove(),{once:true});
    section.append(el('p',stateName(t.status),'muted'));
    if(verified&&receipt){
-    const duration=elapsed(receipt.strategySubmittedAt,receipt.capturedAt);section.append(el('p','RZone source lifecycle recorded'+(duration?' · '+duration+' from submission to capture':''),'mini'));
+    const duration=elapsed(receipt.strategySubmittedAt,receipt.capturedAt);section.append(el('p',(receipt.kind==='manual-link'?'Manual report linked by matching settings and submission time':'RZone source lifecycle recorded')+(duration?' · '+duration+' from submission to capture':''),'mini'));
     const cells=el('dl',undefined,'map-settings');
     for(const [title,key] of [['Strategy submitted','strategySubmittedAt'],['Running observed','strategyStartedAt'],['Strategy completed','strategyCompletedAt'],['Portfolio submitted','portfolioSubmittedAt'],['New report observed','reportOpenedAt'],['Report captured','capturedAt']]){
      const cell=el('div'),time=el('time');time.dateTime=receipt[key];time.textContent=new Date(receipt[key]).toLocaleString();cell.append(el('dt',title),el('dd'));cell.lastChild.append(time);cells.append(cell);
@@ -1123,6 +1203,37 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
    if(typeof dialog.showModal==='function')dialog.showModal();else dialog.setAttribute('open','');
  }
 
+ function trialControl(e,t){
+  const stopping=t.status==='strategy-submitting'&&t.execution?.deferRequested;
+  const kind=t.status==='deferred'?'enqueue':t.status==='queued'?'defer':t.status==='strategy-submitting'?'stop-for-later':null;
+  if(!kind||!['draft','paused','running','pausing'].includes(e.status))return null;
+  const title=(stopping?'Waiting for RZone to stop':kind==='defer'?'Do later':kind==='enqueue'?'Add to end of queue':'Skip for now')+' · Trial '+t.ordinal;
+  const control=button('',async()=>{
+   if(kind==='stop-for-later'){
+    const dialog=el('dialog',undefined,'study-delete-dialog'),actions=el('div',undefined,'study-delete-actions');
+    const heading='Skip Trial '+t.ordinal+' for now?';
+    dialog.setAttribute('aria-label',heading);
+    actions.append(button('Keep running',()=>dialog.close(),'secondary'),button('Stop and defer',()=>{dialog.close();void change();},'primary'));
+    dialog.append(el('h3',heading),el('p','Stopping in RZone loses partial progress. You can run this trial from the beginning later. Vault will wait for RZone to stop before moving on.'),actions);
+    dialog.onclose=()=>dialog.remove();panel.append(dialog);dialog.showModal();return;
+   }
+   await change();
+  },'trial-control '+kind);
+  async function change(){
+   control.disabled=true;
+   await action(async()=>{
+    await command(kind,{id:e.id,trialId:t.id,claimedAt:t.execution?.claimedAt});
+    await load();if(selected===e.id){detail(e.id);content.querySelector('[data-trial-control="'+t.ordinal+'"]')?.focus({preventScroll:true});}
+   });
+   if(control.isConnected)control.disabled=false;
+  }
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg'),path=document.createElementNS(svg.namespaceURI,'path');
+  svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+  path.setAttribute('d',stopping?'M5 5h14v14H5z':kind==='defer'?'M6 5h4v14H6zM14 5h4v14h-4z':kind==='enqueue'?'M7 4v16l13-8z':'M5 4v16l12-8zM18 4h2v16h-2z');
+  svg.append(path);control.append(svg);control.disabled=!!stopping;
+  control.title=title;control.setAttribute('aria-label',title);control.dataset.trialControl=t.ordinal;
+  return control;
+ }
  function trialResults(e,decisions,group,sample){
   const results=new Map([...decisions.items,...['validation','holdout'].flatMap(phase=>e.trials.some(t=>t.phase===phase&&t.status==='saved')?E.decisions(e,runs,phase).items:[])].map(item=>[item.trial.id,item]));
   const eligible=group?.eligible||(!decisions.grouped?decisions.eligible:[]);
@@ -1133,8 +1244,9 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
   wrap.tabIndex=0;wrap.setAttribute('role','region');wrap.setAttribute('aria-label','Trial results table');
   resultTable.setAttribute('aria-label','Experiment trials');
   const sortable=[],entries=[];
-  const singleValue=e.dimensions.length===1;
-  for(const name of ['Trial','Stage',singleValue?e.dimensions[0].label:'Test values','Status',metricName(e.objective),'Actions']){
+  const dimensions=[...e.dimensions].sort((a,b)=>Number(b.key==='momentum.group')-Number(a.key==='momentum.group'));
+  const valueHeading=dimensions.length===1?trialNames[dimensions[0].key]||dimensions[0].label:'Test values';
+  for(const name of ['Trial','Stage',valueHeading,'Status',metricName(e.objective),'Actions']){
    const column=el('th',name);column.scope='col';header.append(column);
    if(name==='Trial'||name===metricName(e.objective)){
     column.setAttribute('aria-sort','none');sortable.push(column);
@@ -1150,11 +1262,18 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
   for(const trial of ordered){
    const result=results.get(trial.id),run=trial.status==='saved'&&runsById.get(trial.runId),row=el('tr'),trialLabel='Trial '+trial.ordinal;
    const number=el('th',trialLabel);number.scope='row';
+   if(extension&&!sample){
+    const control=trialControl(e,trial);
+    if(control)number.prepend(control);
+    else if(trial.status==='saved'){const mark=el('span','✓','trial-saved-mark');mark.setAttribute('aria-hidden','true');number.prepend(mark);}
+    if(trial.status==='strategy-submitting'||trial.status==='deferred')row.dataset.playback=trial.status;
+   }
    if(ranks.has(trial.id)&&(!group||eligible.length>1))number.append(el('small','Rank '+ranks.get(trial.id),'cell-detail'));
    const stage=el('td',trial.phase),settings=el('td'),status=el('td',sample&&trial.status==='saved'?'Sample generated':stateName(trial.status));
+   if(trial.status==='strategy-submitting'&&trial.execution?.deferRequested)status.textContent='Stopping in RZone…';
+   if(trial.status==='queued'&&trial.queueTail)status.textContent='Added back';
    if(trial.period)stage.append(el('small',trial.period.from+' — '+trial.period.to,'cell-detail'));
-   for(const field of e.dimensions)settings.append(el('span',(singleValue?'':field.label+' · ')+trialSettingDisplay(e,trial,field)));
-   if(!settings.childElementCount)settings.textContent='—';
+   settings.append(trialValues(e,trial,dimensions));
    if(result?.reasons.length)status.append(el('small',result.reasons.join(' · '),'cell-detail'));
    const actions=el('td'),links=el('div',undefined,'study-result-actions');
    function add(title,description,fn){const control=button(title,fn,'quiet');control.setAttribute('aria-label',description+' '+trialLabel);links.append(control);}
@@ -1178,9 +1297,13 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
 
   renderedDetail=stamp(e);const sample=store.demo||e.demo===true,active=e.trials.find(t=>E.active.includes(t.status));
   const allSkipped=e.trials.length>0&&e.trials.every(t=>t.status==='skipped');
-  const headline=allSkipped?'No results saved':sample?(e.status==='complete'?'Sample results ready':e.status==='running'?'Generating sample results':e.status==='pausing'?'Finishing current sample':e.status==='paused'?'Sample generation paused':'Preview the experiment workflow'):active?'Trial '+active.ordinal+' of '+e.trials.length+' · '+stateName(active.status):e.status==='running'?'Starting next trial':e.status==='needs-review'?'Review interrupted trial':allDecisions.headline;
+  hero.dataset.live=String(['running','pausing'].includes(e.status));
+  const heldOnly=['paused','draft'].includes(e.status)&&e.trials.some(t=>t.status==='deferred')&&!e.trials.some(t=>t.status==='queued');
+  const headline=heldOnly?'Choose a trial to add back':allSkipped?'No results saved':sample?(e.status==='complete'?'Sample results ready':e.status==='running'?'Generating sample results':e.status==='pausing'?'Finishing current sample':e.status==='paused'?'Sample generation paused':'Preview the experiment workflow'):active?'Trial '+active.ordinal+' of '+e.trials.length+' · '+stateName(active.status):e.status==='running'?'Starting next trial':e.status==='needs-review'?'Review interrupted trial':allDecisions.headline;
   const complete=e.status==='complete'&&e.trials.every(t=>['saved','skipped'].includes(t.status));
   content.replaceChildren(heading(e.name,true),journey(complete||allSkipped?'review':'run'));hero.classList.toggle('is-sample',sample);hero.append(el('p',(sample?'SAMPLE DATA · ':'')+(allSkipped?'ALL TRIALS SKIPPED':stateName(e.status).toUpperCase()),'eyebrow'),el('h3',headline));
+  const held=e.trials.filter(t=>t.status==='deferred').length;
+  if(held)hero.append(el('p',held+' for later · Press play to add a trial to the end of the queue.'+(e.status==='paused'?' Then select Resume tests.':''),'mini'));
   if(allSkipped)hero.append(el('p','Every trial in this study was skipped.','muted'));
   if(sample)hero.append(el('p','Illustrative returns generated here in seconds. No RZone backtests were submitted.','experiment-sample-note'));
 
@@ -1192,7 +1315,7 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
   const lastEvent=e.events.at(-1)?.action;
   const cleanup=e.status==='paused'&&e.trials.find(t=>t.status==='saved'&&(t.id===e.sourceCleanup?.trialId||
    lastEvent==='Recovered saved result for trial '+t.ordinal&&e.events.some(event=>event.action==='Trial '+t.ordinal+': Source dialog did not close.')));
-  if(cleanup)content.append(el('p','Trial '+cleanup.ordinal+' was saved. Close any open RZone report or settings dialog, then reconnect to continue with the next queued trial.','notice'));
+  if(cleanup)content.append(recoveryCard('saved'));
 
   if(['draft','paused'].includes(e.status)&&e.trials.some(t=>t.status==='queued')){
 
@@ -1223,17 +1346,22 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
    n.append(el('strong','Trial '+t.ordinal+' needs review'),el('p',t.error));
    if(extension&&!sample){
     error.setAttribute('role','alert');
-    const beforeSubmission=E.canRetryUnsubmitted(t),recoverLabel=beforeSubmission?'Return trial to queue':'Recover this trial';
+    const beforeSubmission=E.canRetryUnsubmitted(t);
+    const matches=beforeSubmission||runs.some(r=>r.id===t.runId)?[]:runs.filter(r=>{try{return !!E.manualMatch(e,t,r);}catch{return false;}});
+    const manual=matches.length===1?matches[0]:null;
+    const recoverLabel=beforeSubmission?'Return trial to queue':manual?'Link saved report':'Recover this trial';
     const recover=button(recoverLabel,async()=>{
      recover.disabled=skip.disabled=true;recover.textContent=beforeSubmission?'Checking trial progress…':'Checking original result…';error.textContent='';
-     try{await command('recover',{id,trialId:t.id});await load();detail(id);}
+     try{await command('recover',{id,trialId:t.id,...(manual?{manualRunId:manual.id,savedAt:manual.savedAt,strategyId:manual.parameters.strategy.id,portfolioId:manual.parameters.id}:{})});await load();detail(id);}
      catch(failure){error.textContent=failure.message;}
      finally{recover.disabled=skip.disabled=false;recover.textContent=recoverLabel;}
     },'primary');
     const skip=button('Skip this trial',()=>action(async()=>{await command('skip',{id,trialId:t.id});await load();detail(id);}), 'quiet');
     const invalidExit=beforeSubmission&&localSetup&&e.baseline.origin==='vault-setup'&&S.marketTrendExitIssue({...e.baseline.setup.config,...t.patch});
     if(invalidExit)n.append(el('p',invalidExit,'muted'),button('Copy and fix setup',()=>action(()=>newTest(null,false,e,true)),'primary'));
-    else n.append(el('p',beforeSubmission?'Vault stopped before submitting this strategy. Return the trial to the queue, then reconnect and resume.':'Keep the original RZone tab open. Vault can save the matching result and continue with queued trials without submitting this strategy again.','muted'),recover);
+    else if(manual)n.append(el('p','Found a manual save with matching settings and submission time · '+manual.trades.rows.length.toLocaleString()+' trades · '+manual.charts.length+' charts · '+new Date(manual.savedAt).toLocaleString()+'. Link it without running this trial again. The study will stay paused until you resume.'),recover);
+    else if(matches.length>1)n.append(el('p','Multiple saved reports match. Review their submission times before continuing. No report was linked.'));
+    else n.append(recoveryCard(beforeSubmission?'setup':'submitted',t.error),recover);
     n.append(skip,error);
    }
    content.append(n);
@@ -1280,7 +1408,31 @@ async function render({target,store,runs,onOpen:openSaved,onExit,onNotice,table,
 
  await load();if(!alive())return;if(startNew)await action(()=>newTest());else if(baselineRun){try{await builder(baselineRun);}catch(error){list();throw error;}}else if(studyId)detail(studyId);else list();syncTimeoutPrompt();
 
- async function refresh(){if(!alive()){dispose();return;}if(extension&&document.visibilityState==='hidden'||refreshing||deletionDialog||calendarOpen())return;refreshing=true;try{await load();if(!alive()||deletionDialog||calendarOpen())return;syncTimeoutPrompt();if(wizard&&!wizard.connecting)setupSourceValid();if(content.querySelector('[data-rzone]'))refreshSource();if(!content.contains(document.activeElement)){if(selected&&renderedDetail!==stamp(experiments.find(e=>e.id===selected)))detail(selected);else if(!selected&&!wizard&&renderedList!==listStamp())list();}}catch(error){notice.textContent=error.message;}finally{refreshing=false;}}
+ async function refresh(){
+  if(!alive()){dispose();return;}
+  if(extension&&document.visibilityState==='hidden'||refreshing||deletionDialog||calendarOpen())return;
+  refreshing=true;
+  try{
+   await load();
+   if(!alive()||deletionDialog||calendarOpen())return;
+   syncTimeoutPrompt();
+   if(wizard&&!wizard.connecting)setupSourceValid();
+   if(content.querySelector('[data-rzone]'))refreshSource();
+   const focused=content.contains(document.activeElement),current=experiments.find(e=>e.id===selected);
+   if(selected&&!wizard&&renderedDetail!==stamp(current)){
+    // A focused results table or group picker must not freeze the live
+    // trial count. Keep the focus guard for editable forms and dialogs.
+    const live=content.querySelector('.experiment-hero')?.dataset.live==='true';
+    if(focused&&(!live||!document.activeElement.closest('.study-results-table, .experiment-evidence, [aria-label="Compare matching conditions"]')))return;
+    const summaries=()=>[...content.querySelectorAll('.trial-values summary')];
+    const expanded=new Set(summaries().filter(n=>n.parentElement.open).map(n=>n.getAttribute('aria-label')));
+    const label=focused&&document.activeElement.getAttribute('aria-label');
+    detail(selected);
+    for(const node of summaries())if(expanded.has(node.getAttribute('aria-label')))node.parentElement.open=true;
+    if(label)[...content.querySelectorAll('[aria-label]')].find(n=>n.getAttribute('aria-label')===label)?.focus({preventScroll:true});
+   }else if(!focused&&!selected&&!wizard&&renderedList!==listStamp())list();
+  }catch(error){notice.textContent=error.message;}finally{refreshing=false;}
+ }
  timer=setInterval(refresh,3000);
  if(extension)document.addEventListener('visibilitychange',refresh);
 

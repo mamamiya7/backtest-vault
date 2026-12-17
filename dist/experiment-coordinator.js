@@ -284,6 +284,24 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
   }
   return profiles;
  }
+ // Compare consecutive observations on the existing trial lease. Never
+ // extend from the ETA, a first reading, a changed batch, or a stale count.
+ function progressExtension(m,l,study,trial,now){
+  const p=m.stockProgress;
+  if(!p||trial.status!=='strategy-submitting'||p.trialId!==trial.id||p.token!==l.token||
+     !Number.isSafeInteger(p.total)||!Number.isSafeInteger(p.done)||p.total<=0||p.done<0||p.done>p.total)return false;
+  const previous=l.stockProgress;
+  if(!previous){l.stockProgress={total:p.total,done:p.done};return false;}
+  if(previous.total!==p.total||p.done<=previous.done)return false;
+  previous.done=p.done;
+  const deadline=E.trialDeadline(study,trial),left=deadline-now;
+  const windowMs=Math.min(120000,study.timeoutMinutes*15000)+Math.min(60000,study.timeoutMinutes*10000);
+  if(left<=0||left>windowMs||trial.execution.keepDeadline===deadline||p.done===p.total)return false;
+  trial.execution.previousDeadlineAt=deadline;
+  trial.execution.deadlineAt=now+study.timeoutMinutes*60000;
+  E.journal(study,'Automatically extended trial '+trial.ordinal+' at '+p.done+' / '+p.total+' stocks',new Date(now).toISOString());
+  return true;
+ }
  async function execute(m,sender,received){
   const source=sender.id===runtime.id&&sender.tab&&(sender.frameId===undefined||sender.frameId===0)&&new URL(sender.url||'https://invalid/').origin==='https://zone.definedgesecurities.com';
   const url=runtime.getURL('index.html'),dashboard=sender.id===runtime.id&&(sender.url===url||sender.url?.startsWith(url+'?'));
@@ -296,13 +314,16 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
    // Review the old deadline before accepting a late heartbeat. A returning tab
    // cannot erase a period during which its submission outcome was unknown.
    const l=await reviewLease(state),owned=l&&state['experiment:'+l.experimentId],trial=owned?.trials.find(t=>t.id===l.trialId);
+   let extended=false;
    if(l?.tabId===sender.tab.id&&l.session===m.session&&!m.failed&&['running','pausing'].includes(owned?.status)&&E.active.includes(trial?.status)){
-    l.seenAt=clock();await storage.set({'runner:lease':l});
+    l.seenAt=clock();
+    extended=progressExtension(m,l,owned,trial,l.seenAt);
+    await storage.set({'runner:lease':l,...(extended?{['experiment:'+owned.id]:owned}:{})});
    }
    const recovery=l?.recoveryPending&&l.tabId===sender.tab.id&&l.session===m.session&&E.active.includes(trial?.status)&&['running','pausing'].includes(owned?.status);
    const mine=recovery?owned:Object.entries(state).find(([key,e])=>key.startsWith('experiment:')&&e.status==='running'&&e.owner?.tabId===sender.tab.id&&e.owner.session===m.session)?.[1];
    const timeout=trial&&l.tabId===sender.tab.id&&l.session===m.session&&E.waitingForResult(trial.status)
-    ?{trialId:trial.id,deadlineAt:E.trialDeadline(owned,trial)}:undefined;
+    ?{trialId:trial.id,...(l.deferRequested&&trial.status==='strategy-submitting'?{deferToken:l.token}:{}),deadlineAt:E.trialDeadline(owned,trial),...(extended?{automatic:true}:{}),...(trial.execution.keepDeadline===E.trialDeadline(owned,trial)?{kept:true}:{})}:undefined;
    return {ok:true,id:mine?.id||null,...(timeout?{timeout}:{}),...(recovery?{recovery:true}:{})};
   }
   if(dashboard&&m.action==='list'){
@@ -453,7 +474,7 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
    await storage.remove('experiment:'+current.id);return {ok:true,deleted:true};
   }
   const commandStarted=clock();
-  const timeoutCommand=m.action==='extend-timeout'||m.action==='trial-timeout';
+  const timeoutCommand=['extend-timeout','trial-timeout','keep-timeout'].includes(m.action);
   const readsLease=timeoutCommand||source&&['checkpoint','fail'].includes(m.action);
   const [e,lease]=await Promise.all([get('experiment:'+m.id),readsLease?get('runner:lease'):null]);
   if(!e)throw Error('Experiment not found.');validateStudy(e);
@@ -466,6 +487,11 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
    // Either surface may extend. A second click for the same deadline is a no-op.
    if(m.deadlineAt===t.execution.previousDeadlineAt&&Number.isSafeInteger(m.deadlineAt))return {ok:true,deadlineAt};
    if(m.deadlineAt!==deadlineAt||!E.timeoutWarning(e,deadlineAt,received))throw Error('The timeout extension window has closed.');
+   if(m.action==='keep-timeout'){
+    t.execution.keepDeadline=deadlineAt;
+    await put(e);
+    return {ok:true,deadlineAt};
+   }
    t.execution.previousDeadlineAt=deadlineAt;
    t.execution.deadlineAt=Math.max(deadlineAt,received+e.timeoutMinutes*60000);
    E.journal(e,'Extended timeout for trial '+t.ordinal,new Date(clock()).toISOString());
@@ -486,10 +512,34 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
     }else tab=await sourceStatus(await get('runner:tab:'+m.tabId));
     if(!tab?.ready)throw Error(tab?.reason||'RZone is not responding. Open RZone and refresh its tab if it is idle, then return here and retry.');
     if(e.demo||!e.trials.some(t=>t.status==='queued'))throw Error('There are no queued real trials.');
-    if(account?.enabled){for(const trial of e.trials.filter(t=>t.status==='saved')){const saved=await get('run:'+trial.runId);validateCapture(e,trial,saved);await account.settle(trial.runId,'saved');}await account.start(e.trials.filter(t=>t.status==='queued').length);}
+    if(account?.enabled){for(const trial of e.trials.filter(t=>t.status==='saved')){const saved=await get('run:'+trial.runId);validateCapture(e,trial,saved);await account.settle(trial.id,'saved');}await account.start(e.trials.filter(t=>t.status==='queued').length);}
     L.validate('momentum',E.fields(e.baseline,'momentum'));
     if(L.validate('execution',E.fields(e.baseline,'execution')).selection!=='Price')throw Error('Automatic execution currently requires Price selection.');
     delete e.sourceCleanup;e.owner={tabId:tab.id,session:tab.session};e.status='running';E.journal(e,'Started on selected RZone tab');await put(e);return {ok:true,tabId:tab.id};
+   }
+   if(['defer','enqueue','stop-for-later'].includes(m.action)){
+    const t=e.trials.find(x=>x.id===m.trialId);
+    if(e.demo||!t||!['draft','running','pausing','paused'].includes(e.status))throw Error('This study cannot change its queue right now.');
+    if(await get('run:'+t.runId))throw Error('This trial already has a saved result. Review it before continuing.');
+    if(m.action==='stop-for-later'){
+     const lease=await get('runner:lease');
+     if(t.status!=='strategy-submitting'||!lease||lease.trialId!==t.id||lease.experimentId!==e.id||
+        lease.session!==e.owner?.session||lease.tabId!==e.owner?.tabId||lease.recoveryPending||
+        t.execution?.claimedAt!==m.claimedAt||clock()-lease.seenAt>=90000||clock()>=E.trialDeadline(e,t))
+      throw Error('This strategy is no longer available to stop. Check its current status.');
+     if(!lease.deferRequested){
+      lease.deferRequested=true;t.execution.deferRequested=true;
+      E.journal(e,'Requested RZone stop for trial '+t.ordinal);
+      await storage.set({['experiment:'+e.id]:e,'runner:lease':lease});
+     }
+     return {ok:true};
+    }
+    const hold=m.action==='defer';
+    if(t.status!==(hold?'queued':'deferred'))throw Error('This trial changed. Check the queue again.');
+    if(hold){t.status='deferred';delete t.queueTail;}
+    else{t.status='queued';t.queueTail=e.revision+1;delete t.execution;}
+    E.journal(e,'Trial '+t.ordinal+(hold?' set aside for later':' added to the end of the queue'));
+    await put(e);return {ok:true};
    }
    if(m.action==='pause'){if(['running','pausing'].includes(e.status)){e.status=(await get('runner:lease'))?.experimentId===e.id?'pausing':'paused';if(e.status==='paused')delete e.owner;E.journal(e,'Stop after current trial requested');await put(e);}return {ok:true};}
    if(m.action==='skip'){
@@ -507,6 +557,23 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
      if(m.action==='reconcile')throw Error('No durable result is available to reconcile.');
      if(e.demo||e.status!=='needs-review'||e.trials.some(other=>other!==t&&(E.active.includes(other.status)||other.status==='uncertain')))throw Error('Resolve the other interrupted trial before continuing.');
      if((await collection('experiment:')).some(other=>other.id!==e.id&&['running','pausing'].includes(other.status)))throw Error('Another experiment is running.');
+     if(m.manualRunId){
+      if(lease&&lease.trialId!==t.id)throw Error('Another trial owns the RZone tab.');
+      if(typeof m.manualRunId!=='string'||m.manualRunId.length!==36)throw Error('Invalid manual report ID.');
+      const key='run:'+m.manualRunId,original=await get(key);
+      const match=original?.id===m.manualRunId&&E.manualMatch(e,t,original);
+      if(!match||original.savedAt!==m.savedAt||original.parameters.strategy.id!==m.strategyId||original.parameters.id!==m.portfolioId)throw Error('The saved report no longer matches this trial. Refresh Vault and review the report.');
+      const {trial,linked}=match;
+      validateCapture(e,trial,linked);
+      Object.assign(t,trial,{error:null});
+      e.status=e.trials.every(x=>['saved','skipped'].includes(x.status))?'complete':'paused';
+      delete e.owner;
+      E.journal(e,'Linked manual report to trial '+t.ordinal+' after checking submission times and settings.');
+      E.validate(e);
+      if(account?.enabled)await account.settle(t.id,'saved');
+      await storage.set({[key]:linked,['experiment:'+e.id]:e,'runner:lease':null});
+      return {ok:true,linked:true};
+     }
      if(E.canRetryUnsubmitted(t)){
       if(lease&&lease.trialId!==t.id)throw Error('Another trial owns the RZone tab.');
       // The runner must record submission intent before clicking Backtest.
@@ -523,7 +590,7 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
       throw Error('Vault could not verify the original submission. If its report is still open, save a copy from RZone before closing the tab.');
      }
      t.status=receipt.portfolioId?'portfolio-submitting':'strategy-submitting';
-     t.error=null;t.execution.deadlineAt=clock()+e.timeoutMinutes*60000;
+     t.error=null;delete t.execution.deferRequested;t.execution.deadlineAt=clock()+e.timeoutMinutes*60000;
      e.status='running';E.journal(e,'Recovering original RZone submission for trial '+t.ordinal,new Date(clock()).toISOString());
      await storage.set({['experiment:'+e.id]:e,'runner:lease':{experimentId:e.id,trialId:t.id,token:uuid(),tabId,session,seenAt:clock(),recoveryPending:true,recovery:{strategyId:receipt.strategyId,portfolioId:receipt.portfolioId??null}}});
      return {ok:true,tabId,recovering:true};
@@ -554,7 +621,7 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
    }
    if(e.status!=='running'||existing)return {ok:true,trial:null};
    const interrupted=e.trials.find(t=>E.active.includes(t.status));if(interrupted){interrupted.status='uncertain';interrupted.error='The active trial lost its saved ownership record. Review the source result before continuing.';e.status='needs-review';E.journal(e,interrupted.error);await put(e);return {ok:true,trial:null};}
-   const evidence=e.mode==='adaptive'?(await Promise.all(e.trials.filter(t=>t.phase==='discovery'&&t.status==='saved').map(t=>get('run:'+t.runId)))).filter(Boolean):[];const t=E.nextTrial(e,evidence);if(!t){e.status='complete';delete e.owner;E.journal(e,'Stage complete');await put(e);return {ok:true,trial:null};}
+   const evidence=e.mode==='adaptive'?(await Promise.all(e.trials.filter(t=>t.phase==='discovery'&&t.status==='saved').map(t=>get('run:'+t.runId)))).filter(Boolean):[];const t=E.nextTrial(e,evidence);if(!t){const held=e.trials.some(x=>x.status==='deferred');e.status=held?'paused':'complete';delete e.owner;E.journal(e,held?'Only deferred trials remain':'Stage complete');await put(e);return {ok:true,trial:null};}
    // Never overwrite an existing record under a queued trial's ID. This can
    // happen after a partial backup/import or a lost acknowledgement.
    if(await get('run:'+t.runId)){t.status='uncertain';t.error='A saved record already exists for this trial. Review it before continuing.';e.status='needs-review';E.journal(e,t.error);await put(e);return {ok:true,trial:null};}
@@ -566,6 +633,15 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
   const l=await reviewLease(leaseState),t=e.trials.find(t=>t.id===m.trialId);
   if(!l||l.experimentId!==e.id||l.trialId!==t?.id||l.token!==m.token||l.session!==m.session)throw Error('Trial ownership changed. Stop and review.');
   if(clock()-l.seenAt>=90000)throw Error('Trial ownership expired. Stop and review the current source result.');
+  if(m.action==='stopped-for-later'){
+   if(!l.deferRequested||!t.execution?.deferRequested||t.status!=='strategy-submitting'||!['running','pausing'].includes(e.status)||await get('run:'+t.runId))throw Error('The stop could not be verified. Review this trial.');
+   t.status='deferred';delete t.queueTail;delete t.execution.deferRequested;
+   t.events.push({status:'deferred',at:new Date(clock()).toISOString()});
+   if(e.status==='pausing'||!e.trials.some(x=>x.status==='queued')){e.status='paused';delete e.owner;}
+   E.journal(e,'RZone stopped trial '+t.ordinal+'. Run it again from the beginning when ready.');
+   await storage.set({['experiment:'+e.id]:e,'runner:lease':null});
+   return {ok:true,status:e.status};
+  }
   if(m.action==='fail'){t.status='uncertain';t.error=String(m.error||'Interrupted').slice(0,1000);e.status='needs-review';E.journal(e,'Trial '+t.ordinal+': '+t.error);await put(e);return {ok:true};}
   if(m.action==='checkpoint'){
    if(!['running','pausing'].includes(e.status))throw Error('Experiment is paused for review.');
@@ -577,10 +653,14 @@ function createCoordinator({storage,runtime,probe,configure,openSource,account,t
     t.captureTiming={...timing,confirm:Math.max(0,clock()-commandStarted)};
    }
    const ready=clock();
+   if(m.stage==='strategy-complete'&&l.deferRequested){
+    delete l.deferRequested;delete t.execution.deferRequested;
+    E.journal(e,'Trial '+t.ordinal+' finished strategy processing before it could be stopped. Continuing to save.');
+   }
    E.transition(e,t,m.stage);
    if(m.stage==='saved'){
     const remaining=e.trials.some(x=>x.status==='queued'),cleanupError=typeof m.cleanupError==='string'&&m.cleanupError.trim().slice(0,300);
-    e.status=!remaining?'complete':e.status==='pausing'||cleanupError?'paused':'running';
+    e.status=!remaining?(e.trials.some(x=>x.status==='deferred')?'paused':'complete'):e.status==='pausing'||cleanupError?'paused':'running';
     if(cleanupError){
      if(remaining)e.sourceCleanup={trialId:t.id,tabId:l.tabId};
      E.journal(e,'Trial '+t.ordinal+' was saved. RZone dialog cleanup stopped: '+cleanupError);

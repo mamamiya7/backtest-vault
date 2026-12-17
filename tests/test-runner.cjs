@@ -28,6 +28,7 @@ if(requestedCatalogue&&!['complete','delayed','empty','radar-empty','rejected','
 const reordered=x=>Array.isArray(x)?x.map(reordered):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,reordered(x[k])])):x;
 async function scenario(options={}){
  const {missingStart=false,extendTimeout=false,declineTimeout=false,manualChangeWhileWaiting=false,recoveryMode=''}=options;
+ let groupRestored=false;
  const timedTrial=extendTimeout||declineTimeout||manualChangeWhileWaiting;
  const {changeLocked=false,overlap=false,staleCompletion=false,rejected=false,reuseReport=false,noRunning=false,preexistingReport=false,vaultSetup=false,missingGroup=false,changedGroupIdentity=false,changedOptions=false,driftDuringRun=false,refreshParents=false,noOptionRefresh=false,emptyOptions=false,variableSet='',bridge=false,closeAfterWake=false,closeStuckAfterWake=false,closeSlowAnimation=false,closeBlockedByChild=false,groupCatalogue='',ruleCatalogue=''}=options;
  const dom=new JSDOM('<body><h1 class="header-text">Momentum Trading BackTesting<div class="tooltip">i</div></h1><div class="account-right"></div></body>',{runScripts:'outside-only',url:'https://zone.definedgesecurities.com/index.html#research'}),w=dom.window,d=w.document;
@@ -120,7 +121,7 @@ async function scenario(options={}){
   const cancelSearches=()=>{pending.forEach(w.clearTimeout);pending=[];};
   const render=(names,query)=>{
    if(groupCatalogue==='missing')return;
-   if(missingGroup&&query)names=[];
+   if(missingGroup&&query&&!groupRestored)names=[];
    if(!menu?.isConnected){menu=d.createElement('div');menu.className='popupContent';menu.innerHTML='<div class="abcd-1"><ul class="ind-list"></ul></div>';d.body.append(menu);}
    const list=menu.querySelector('.ind-list');list.replaceChildren();
    for(const [i,name]of names.entries()){
@@ -173,6 +174,14 @@ async function scenario(options={}){
   if(driftDuringRun)nativeTimeout(()=>{main.querySelectorAll('input,select')[1].value='Manual drift';},100);
   if(!overlap&&!staleCompletion&&!noRunning)done.textContent='Processing';
   if(!noRunning)cancel.textContent='Cancel BackTest';
+  if(options.stopLater&&submissions===1){
+   p.remove();
+   cancel.addEventListener('click',event=>{
+    event.stopImmediatePropagation();
+    if(options.stopLater!=='ignored'){cancel.textContent='BackTest';done.textContent='Cancelled';}
+   },{capture:true,once:true});
+   return;
+  }
   if(timedTrial||recoveryMode==='strategy'&&submissions===1)return;
   if(overlap||staleCompletion||noRunning)nativeTimeout(()=>{
    guardedStates.push({stage:'old-completion',completed:w.VaultCapture.getStrategy()?.completed,portfolios});
@@ -391,6 +400,38 @@ async function scenario(options={}){
   assert.equal(started?.ok,true,started?.error||'The runner fixture could not start the study.');
   for(const fn of listeners)fn({type:'vault-runner-wake'},{id:runtime.id},()=>{});
   let interruptedStrategyId,interruptedPortfolioId;
+  if(options.stopLater){
+   const study=()=>memory['experiment:'+plan.id],first=()=>study().trials[0];
+   for(let n=0;n<300&&!w.VaultCapture.getStrategy()?.startedAt;n++)await sleep(20);
+   assert.equal(first().status,'strategy-submitting');
+   const request={action:'stop-for-later',id:plan.id,trialId:first().id,claimedAt:first().execution.claimedAt};
+   await assert.rejects(coordinator.handle({...request,claimedAt:'old'},dashboard));
+   if(options.stopLater!=='advance')await coordinator.handle({action:'pause',id:plan.id},dashboard);
+   await coordinator.handle(request,dashboard);
+   for(let n=0;n<1200&&!['paused','needs-review'].includes(study().status);n++)await sleep(20);
+   if(options.stopLater==='advance'){
+    assert.deepEqual(study().trials.map(t=>t.status),['deferred','saved','saved'],JSON.stringify(study().trials));
+    assert.equal(study().status,'paused');assert.equal(portfolios,2);assert.equal(submissions,3);
+    await coordinator.handle({action:'enqueue',id:plan.id,trialId:first().id},dashboard);
+    for(let n=0;n<200&&!memory['runner:tab:9']?.ready;n++)await sleep(20);
+    await coordinator.handle({action:'start',id:plan.id,tabId:9},dashboard);
+    for(const fn of listeners)fn({type:'vault-runner-wake'},{id:runtime.id},()=>{});
+    for(let n=0;n<500&&!['complete','needs-review'].includes(study().status);n++)await sleep(20);
+    assert.equal(study().status,'complete');assert.equal(portfolios,3);assert.equal(submissions,4);
+    assert.equal(Object.keys(memory).filter(k=>k.startsWith('run:')).length,3);
+    return;
+   }
+   assert.equal(submissions,1);assert.equal(portfolios,0);assert.equal(memory['run:'+first().id],undefined);
+   if(options.stopLater==='confirmed'){
+    assert.equal(first().status,'deferred',JSON.stringify(first()));
+    assert.equal(study().status,'paused');assert.equal(memory['runner:lease'],null);assert.equal(probe().ready,true);
+    await coordinator.handle({action:'enqueue',id:plan.id,trialId:first().id},dashboard);
+    assert.equal(first().status,'queued');assert.equal(first().execution,undefined);
+   }else{
+    assert.equal(study().status,'needs-review');assert.match(first().error,/did not confirm the stop/);
+   }
+   return;
+  }
   if(recoveryMode){
    const first=()=>memory['experiment:'+plan.id].trials[0],portfolio=recoveryMode==='portfolio',stage=portfolio?'portfolio-submitting':'strategy-submitting';
    for(let n=0;n<200&&!(first().status===stage&&(portfolio?releaseReport:w.VaultCapture.getStrategy()?.startedAt));n++)await sleep(20);
@@ -419,9 +460,11 @@ async function scenario(options={}){
    const strategyId=w.VaultCapture.getStrategy()?.id;
    assert.ok(strategyId&&w.VaultCapture.getStrategy()?.startedAt);
    firstDeadline=E.trialDeadline(plan,memory['experiment:'+plan.id].trials[0]);
+   let processed=0;
    const advanceTo=async time=>{
     // Refresh the real lease between clock steps as the open RZone tab would.
     while(w.Date.now()<time){
+     if(options.autoProgress)done.textContent='Processing '+(++processed)+' / 1,205';
      timeOffset+=Math.min(60000,time-w.Date.now());
      const sampled=w.Date.now();
      for(let n=0;n<25&&(memory['runner:lease']?.seenAt??0)<sampled;n++)await sleep(15);
@@ -430,6 +473,17 @@ async function scenario(options={}){
    };
    await advanceTo(firstDeadline-130000);
    assert.equal(prompt(),undefined,'The warning must stay hidden before the last two minutes');
+   if(options.autoProgress){
+    const study=()=>memory['experiment:'+plan.id];
+    const firstReset=study().trials[0].execution.deadlineAt;
+    assert.ok(firstReset>firstDeadline,'A progressing stock count extends before the warning');
+    await advanceTo(firstReset+3000);
+    assert.ok(study().trials[0].execution.deadlineAt>firstReset);
+    assert.equal(study().events.filter(e=>e.action.startsWith('Automatically extended')).length,2);
+    assert.equal(prompt(),undefined);assert.equal(submissions,1);
+    assert.equal(w.VaultCapture.getStrategy().id,strategyId);
+    cancel.textContent='BackTest';done.textContent='BackTest Completed.';w.VaultCapture.popup('Momentum Trading BackTest').remove();
+   }else{
    await advanceTo(firstDeadline-115000);
    for(let n=0;n<200&&!prompt();n++)await sleep(20);
    const button=prompt();assert.ok(button,'RZone must show the warning before the cutoff');
@@ -455,11 +509,32 @@ async function scenario(options={}){
     cancel.textContent='BackTest';done.textContent='BackTest Completed.';w.VaultCapture.popup('Momentum Trading BackTest').remove();
    }
   }
+  }
   for(let n=0;n<(crossRows||exitMode||variableSet==='universe-timeframe'?1200:600)&&!['complete','needs-review'].includes(memory['experiment:'+plan.id].status);n++)await sleep(20);
   const result=memory['experiment:'+plan.id];
   const runs=Object.entries(memory).filter(([k])=>k.startsWith('run:')).map(([,v])=>v);
   if(['search-ambiguous','exit-search-ambiguous'].includes(ruleCatalogue)){assert.equal(result.status,'needs-review',JSON.stringify(result.trials));assert.match(result.trials[0].error,/more than one RZone choice/);assert.equal(submissions,0);assert.equal(portfolios,0);assert.equal(runs.length,0);assert.equal(ruleSelections.length,0);}
   else if(missingGroup||changedGroupIdentity||changedOptions||driftDuringRun){
+   if(missingGroup){
+    assert.equal(submissions,0);
+    const trial=result.trials[0];
+    assert.equal(trial.status,'uncertain');assert.match(trial.error,/confirm that group/);
+    assert.equal((await coordinator.handle({action:'recover',id:plan.id,trialId:trial.id},dashboard)).requeued,true);
+    groupRestored=true;
+    assert.match(probe().reason,/Close the open report or settings dialog/);
+    main.querySelector('select').closest('tr').firstElementChild.click();
+    assert.equal(probe().ready,true,probe().reason);
+    for(const fn of listeners)fn({type:'vault-runner-wake'},{id:runtime.id},()=>{});
+    await sleep(100);
+    assert.equal(submissions,0,'Requeue alone cannot submit');
+    assert.equal((await coordinator.handle({action:'start',id:plan.id,tabId:9},dashboard)).ok,true);
+    for(const fn of listeners)fn({type:'vault-runner-wake'},{id:runtime.id},()=>{});
+    for(let n=0;n<900&&memory['experiment:'+plan.id].status==='running';n++)await sleep(20);
+    const resumed=memory['experiment:'+plan.id];
+    assert.equal(resumed.status,'complete',resumed.trials[0].error);
+    assert.equal(submissions,plan.trials.length);assert.equal(portfolios,submissions);
+    return;
+   }
    assert.equal(result.status,'needs-review',JSON.stringify(result.trials));assert.equal(runs.length,0);assert.equal(submissions,driftDuringRun?1:0);assert.equal(portfolios,0);
    assert.match(result.trials[0].error,missingGroup?/confirm that group/:changedGroupIdentity?/group.*(?:changed|match|identity)|(?:changed|match|identity).*group/i:changedOptions?/dropdown value is unavailable/:/read-back differs/);if(changedGroupIdentity)assert.equal(groupCommits,0,'An identically labelled but different native Group must not be committed or submitted.');
   }
@@ -527,7 +602,7 @@ async function scenario(options={}){
 }
 // This fixture exercises the production runner/capture/coordinator lifecycle.
 // Its reports and source menus are fictional; it does not constitute live RZone acceptance.
-async function variantLifecycle({mainChart,exitChart,mainMode='Percent',exitMode='Percent',failure='',groupDelay=0,captureTiming=false}){
+async function variantLifecycle({mainChart,exitChart,mainMode='Percent',exitMode='Percent',failure='',groupDelay=0,captureTiming=false,lateClose=false}){
  const L=require('../dist/source-layouts.js'),dom=new JSDOM('<body><h1 class="header-text">Momentum Trading BackTesting</h1><div class="account-right"></div></body>',{runScripts:'outside-only',url:'https://zone.definedgesecurities.com/index.html#research'}),w=dom.window,d=w.document,main=d.querySelector('.account-right');
  installFixtureTime(w);w.structuredClone=structuredClone;
  Object.defineProperty(w.HTMLElement.prototype,'innerText',{get(){return this.textContent;}});
@@ -601,6 +676,13 @@ async function variantLifecycle({mainChart,exitChart,mainMode='Percent',exitMode
  });});
  button(main,'Portfolio Testing',()=>{const p=popup('Portfolio Backtesting');render(p,'portfolio');button(p,'Backtest',()=>{
   if(failure==='close-saved-report'&&!portfolioSubmissions.length)p.querySelector('.close-buton').onclick=()=>{};
+  if(lateClose&&!portfolioSubmissions.length){
+   let closing=false;
+   p.querySelector('.close-buton').onclick=()=>{
+    if(!closing)w.setTimeout(()=>{assert.equal(submissions.length,1);p.remove();},13500);
+    closing=true;
+   };
+  }
   portfolioSubmissions.push(fields(p));if(failure==='duplicate'&&oldReport){d.body.append(oldReport);return;}
   const report=popup('Portfolio Backtesting Report');oldReport=report;reportCount++;const tabs=d.createElement('div');for(const name of ['Quick Stats','Statistics','Charts','Trade Details']){const tab=d.createElement('div');tab.setAttribute('role','tab');tab.textContent=name;if(captureTiming&&name==='Quick Stats')tab.className='selected';tab.onclick=()=>{for(const t of tabs.children)t.className='';tab.className='selected';reportClicks.push(name);if(captureTiming&&name==='Charts')w.setTimeout(()=>panel.append(...graphics),900);};tabs.append(tab);}report.append(tabs);
   const panel=d.createElement('div');panel.setAttribute('role','tabpanel');panel.innerHTML='<div class="stats-card"><div class="status">Total no. of Trades</div><div class="amt">4</div></div><div class="stats-card"><div class="status">Gross Total Returns( % )</div><div class="amt">'+reportCount+'%</div></div><table class="dropdown-table-body"><tr><td>Group</td><td>Demo universe 40</td></tr></table>'+Array.from({length:6},(_,i)=>'<svg class="highcharts-root" xmlns="http://www.w3.org/2000/svg"><title>Chart '+i+'</title><path d="M0 0 L20 10"/></svg>').join('')+'<table class="rade-result-detail"></table><span id="curPageTextEle">1</span><span id="lastPageTextEle">2</span><img src="/firstPage.png"><img src="/next.png">';report.append(panel);
@@ -968,12 +1050,23 @@ async function filterScenario(mode,dailySeed){
    if(layout.chart==='Renko')for(const [at,value]of [[layout.modeIndex,layout.sizeIndex],[layout.exitModeIndex,layout.exitSizeIndex]])if(Number.isInteger(at))current[at].addEventListener('change',()=>{const reset=()=>{current[value].value=['ATR','ATR %'].includes(current[at].selectedOptions[0].textContent)?'14':'1';};if(mode==='market-renko-delayed')nativeTimeout(reset,650);else reset();});
   }
  }
- const marketButton=button(main,'Market Trend Filter',()=>{const p=popup('Market Trend Filter');render(p,'marketFilter',filterState);button(p,'Save',()=>{filterState=fields(p);filterSaves++;p.remove();});});marketButton.disabled=true;
+ const marketButton=button(main,'Market Trend Filter',()=>{const p=popup('Market Trend Filter');render(p,'marketFilter',filterState);button(p,'Save',()=>{
+  filterState=fields(p);filterSaves++;
+  if(mode==='market-stuck-save')return;
+  if(mode==='market-slow-save'&&filterSaves===1)w.setTimeout(()=>{assert.equal(submissions,0);p.remove();},8500);
+  else p.remove();
+ });});marketButton.disabled=true;
  render(main,'momentum',mainState);const done=d.createElement('span');done.textContent='BackTest Completed.';main.append(done);let backtest;
  backtest=button(main,'BackTest',()=>{const p=popup('Momentum Trading BackTest');render(p,'execution',sourceTemplate.stages.execution.fields);button(p,'Backtest',()=>{submissions++;backtest.textContent='Cancel BackTest';done.textContent='Processing';nativeTimeout(()=>{backtest.textContent='BackTest';done.textContent='BackTest Completed.';p.remove();},160);});});
  button(main,'Portfolio Testing',()=>{const p=popup('Portfolio Backtesting');render(p,'portfolio',sourceTemplate.stages.portfolio.fields);button(p,'Backtest',()=>{portfolios++;const report=popup('Portfolio Backtesting Report'),tabs=d.createElement('div');for(const name of ['Quick Stats','Statistics','Charts','Trade Details']){const tab=d.createElement('div');tab.setAttribute('role','tab');tab.textContent=name;tab.onclick=()=>{for(const t of tabs.children)t.className='';tab.className='selected';};tabs.append(tab);}report.append(tabs);const panel=d.createElement('div');panel.setAttribute('role','tabpanel');panel.innerHTML='<div class="stats-card"><div class="status">Total no. of Trades</div><div class="amt">1</div></div><div class="stats-card"><div class="status">Gross Total Returns( % )</div><div class="amt">10%</div></div><table class="dropdown-table-body"><tr><td>Group</td><td>Demo universe 40</td></tr></table>'+Array.from({length:6},(_,i)=>'<svg class="highcharts-root" xmlns="http://www.w3.org/2000/svg"><title>Chart '+i+'</title><path d="M0 0 L20 10"/></svg>').join('')+'<table class="rade-result-detail"><tr><th>Sr #</th><th>Symbol</th><th>Qty</th></tr><tr><td>1</td><td>FICTIONAL</td><td>10</td></tr></table><span id="curPageTextEle">1</span><span id="lastPageTextEle">1</span><img src="/firstPage.png"><img src="/next.png">';report.append(panel);});});
  const runtime={id:'filter-test',getURL:path=>'chrome-extension://filter-test/'+path},source={id:runtime.id,url:w.location.href,tab:{id:9}},dashboard={id:runtime.id,url:runtime.getURL('index.html')},storage={get:async key=>E.clone(key?{[key]:memory[key]??null}:memory),set:async value=>Object.assign(memory,E.clone(value))};let uuid=0;
  const coordinator=createCoordinator({storage,runtime,uuid:()=> 'filter-id-'+(++uuid)});w.chrome={storage:{local:storage},runtime:{...runtime,sendMessage:message=>coordinator.handle(message,source),onMessage:{addListener:fn=>listeners.push(fn)}}};w.URL.createObjectURL=()=> 'blob:filter';w.URL.revokeObjectURL=()=>{};
+ // JSDOM cannot dispatch trusted clicks. Mark only the simulated user's clicks.
+ const manualEvents=new WeakSet(),listen=d.addEventListener.bind(d);
+ if(mode==='market-manual')d.addEventListener=(type,fn,options)=>listen(type,['click','change','input'].includes(type)&&options===true?event=>{
+  if(!manualEvents.has(event))return fn(event);
+  fn({type,target:event.target,isTrusted:true,preventDefault:()=>event.preventDefault(),stopImmediatePropagation:()=>event.stopImmediatePropagation()});
+ }:fn,options);
  for(const name of ['core.js','presentation.js','intelligence.js','source-layouts.js','setup.js','experiments.js','capture.js','runner.js'])w.eval(fs.readFileSync(path.join(base,name),'utf8'));
  const request=data=>new Promise(resolve=>{for(const fn of listeners)fn(data,{id:runtime.id},resolve);});
  const statusProbe=d.createElement('span');w.VaultCapture.addControl(statusProbe);const hostStatus=()=>statusProbe.nextElementSibling.textContent;
@@ -987,6 +1080,45 @@ async function filterScenario(mode,dailySeed){
    assert.deepEqual(fields(main),initial);
    assert.equal(selectionIDs(),originalSelectionIDs);
    assert.equal(submissions,0);assert.equal(filterSaves,0);
+  }
+  if(mode==='market-manual'){
+   const sounds=[],sendMessage=w.chrome.runtime.sendMessage;
+   w.chrome.runtime.sendMessage=async message=>message.type==='vault-manual-chime'?sounds.push(message.kind):sendMessage(message);
+   const click=target=>{const e=new w.MouseEvent('click',{bubbles:true,cancelable:true});manualEvents.add(e);target.dispatchEvent(e);};
+   const edit=async(target,stage)=>{const e=new w.Event('input',{bubbles:true});manualEvents.add(e);target.dispatchEvent(e);await sleep(240);assert.match(hostStatus(),new RegExp('Recording (manual )?'+stage+' edits'));};
+   const C=w.VaultCapture,filter=()=>C.popup('Market Trend Filter'),setup=()=>C.popup('Momentum Trading BackTest');
+   const gate=nodes(main)[2];gate.checked=true;gate.dispatchEvent(new w.Event('change',{bubbles:true}));
+   click(backtest);assert.ok(filter());assert.equal(setup(),undefined);assert.equal(filterSaves,0);
+   filter().querySelector('.close-buton').click();C.monitor();assert.equal(setup(),undefined);assert.equal(submissions,0);
+   click(backtest);
+   filter().querySelector('button').onclick=()=>popup('Error');
+   filter().querySelector('button').click();C.monitor();
+   C.popup('Error').remove();filter().remove();C.monitor();
+   assert.equal(setup(),undefined);assert.equal(C.getMarketTrend(),null);assert.equal(submissions,0);
+   click(backtest);await edit(filter().querySelector('select'),'filter');filter().querySelector('button').click();C.monitor();
+   assert.ok(setup());assert.equal(filterSaves,1);assert.equal(submissions,0);
+   setup().querySelector('.close-buton').click();
+   const group=nodes(main)[1];group.value='Demo universe 60';await edit(group,'strategy');
+   group.value='Demo universe 20'; // A silent final update must override the earlier draft.
+   click(backtest);assert.ok(setup());assert.equal(filter(),undefined);
+   await edit(nodes(setup())[0],'execution');
+   click(setup().querySelector('button'));C.monitor();await sleep(220);C.monitor();
+   assert.equal(submissions,1);assert.equal(C.getStrategy().completed,true);
+   gate.click();gate.click();assert.equal(C.getMarketTrend(),null);
+   const portfolioButton=[...main.querySelectorAll('button')].find(b=>b.textContent==='Portfolio Testing');
+   portfolioButton.click();
+   await edit(nodes(C.popup('Portfolio Backtesting'))[0],'portfolio');
+   C.popup('Portfolio Backtesting').querySelector('button').click();C.monitor();
+   assert.match(hostStatus(),/Report linked to recorded settings/);
+   const run=await C.capture();assert.ok(run,hostStatus());
+   assert.match(hostStatus(),/Verified \d+ saved fields .*including \d+ Market Trend Filter fields/);
+   assert.deepEqual(sounds,['trial','complete'],'One manual strategy tone and one verified report tone');
+   assert.deepEqual(memory['run:'+run.id].parameters.strategy.marketTrend.fields,filterState);
+   assert.equal(run.parameters.strategy.auxiliarySettingsUncaptured,false);
+   assert.deepEqual(JSON.parse(JSON.stringify(run.parameters.strategy.marketTrend.fields)),filterState);
+   assert.equal(run.parameters.strategy.main.fields[1].value,'Demo universe 20');
+   assert.equal(run.warnings.some(x=>x.includes('Market Trend Filter')),false);
+   assert.equal(portfolios,1);assert.equal(filterSaves,1);return;
   }
   if(mode==='market-filter'){
    const priorClears=symbolQueryClears,initial=fields(main),filterTemplate=structuredClone(sourceTemplate);delete filterTemplate.stages.marketFilter;
@@ -1080,7 +1212,12 @@ async function filterScenario(mode,dailySeed){
   const alternateExit=L.marketActions.slice(2).includes(config['marketFilter.action'])?{'marketFilter.stop.enabled':true}:{};
  const finalConfig={...config,'momentum.market-filter':true,...alternateExit,...(mode==='combined'?{'momentum.rs':true}:{}),...(mode==='market-retained'?{'marketFilter.method':'D Smart','marketFilter.ema':37,'marketFilter.dsmart':41,'marketFilter.mast':53,'marketFilter.ktqp':67,'marketFilter.index.symbol':'Changed Demo index','marketFilter.numerator.symbol':'Changed Demo numerator','marketFilter.denominator.symbol':'Changed Demo denominator'}:{}),...(['market-renko','market-renko-delayed'].includes(mode)?{'marketFilter.brick.size':17,'marketFilter.exit.brick.size':21}:{})},plan=E.create({id:'filter-proof',name:'Verified filter submissions',baseline:S.configToBaseline(finalConfig,normalized,{id:'filter-baseline',name:'Filters',demo:false}),dimensions:[{key:'marketFilter.mode',values:['Index','RS']}],objective:'returns',minTrades:0});memory['experiment:'+plan.id]=plan;
   if(['market-renko','market-renko-delayed'].includes(mode)){filterState=L.projectMarketFilter(sourceTemplate.stages.marketFilter.fields,{mode:'Index',action:L.marketActions[2]});const layout=L.marketFilter(filterState);for(const index of [layout.modeIndex,layout.exitModeIndex])filterState[index].value='Percent';for(const index of [layout.sizeIndex,layout.exitSizeIndex])filterState[index].value='1';}
-  for(let n=0;n<30&&!memory['runner:tab:9']?.ready;n++)await sleep(10);if(mode==='market-renko-delayed'){await request({type:'vault-runner-wake'});await sleep(100);}await coordinator.handle({action:'start',id:plan.id,tabId:9},dashboard);await request({type:'vault-runner-wake'});for(let n=0;n<1600&&!['complete','needs-review'].includes(memory['experiment:'+plan.id].status);n++)await sleep(20);const result=memory['experiment:'+plan.id];assert.equal(result.status,'complete',JSON.stringify(result.trials.map(t=>({status:t.status,error:t.error}))));assert.equal(submissions,2);assert.equal(portfolios,2);assert.equal(filterSaves,2);assert.equal(orderClicks,0);
+  for(let n=0;n<30&&!memory['runner:tab:9']?.ready;n++)await sleep(10);if(['market-slow-save','market-stuck-save','market-renko-delayed'].includes(mode)){await request({type:'vault-runner-wake'});await sleep(100);}await coordinator.handle({action:'start',id:plan.id,tabId:9},dashboard);await request({type:'vault-runner-wake'});for(let n=0;n<(mode==='market-stuck-save'?4000:1600)&&!['complete','needs-review'].includes(memory['experiment:'+plan.id].status);n++)await sleep(20);const result=memory['experiment:'+plan.id];
+  if(mode==='market-stuck-save'){
+   assert.equal(result.status,'needs-review');assert.match(result.trials[0].error,/could not confirm the Market Trend Filter save/);
+   assert.equal(submissions,0);assert.equal(portfolios,0);assert.equal(filterSaves,1);assert.ok(E.canRetryUnsubmitted(result.trials[0]));return;
+  }
+  assert.equal(result.status,'complete',JSON.stringify(result.trials.map(t=>({status:t.status,error:t.error}))));assert.equal(submissions,2);assert.equal(portfolios,2);assert.equal(filterSaves,2);assert.equal(orderClicks,0);
   for(const trial of plan.trials){const run=memory['run:'+trial.runId];assert.ok(run);E.verifySettings(E.expected(plan,trial),run);assert.equal(run.parameters.strategy.auxiliarySettingsUncaptured,false);assert.ok(run.parameters.strategy.marketTrend.at);const layout=L.marketFilter(E.fields(run,'marketFilter'));assert.equal(E.fields(run,'marketFilter')[layout.rsModeIndex].checked,trial.patch['marketFilter.mode']==='RS');assert.ok(run.experiment.evidence.strategySubmissionId);}
   if(mode==='market-filter'){assert.ok(w.VaultCapture.getMarketTrend(),'The successful source Save has a current receipt.');const error=popup('Error');assert.equal(w.VaultCapture.getMarketTrend(),null,'A source error immediately makes the receipt unusable.');error.querySelector('.close-buton').click();assert.equal(w.VaultCapture.getMarketTrend(),null,'Dismissing a source error must not resurrect its earlier Save receipt.');for(const trial of plan.trials)E.verifySettings(E.expected(plan,trial),memory['run:'+trial.runId]);}
  }finally{try{noSymbolMenus();}finally{dom.window.close();}}
@@ -1096,13 +1233,15 @@ async function filterScenario(mode,dailySeed){
   {vaultSetup:true,variableSet:'execution-context'},{vaultSetup:true,variableSet:'portfolio-sizing'},
   ...['P&F','Renko','cache','warm','warm-reversal','cache-reconnect'].map(chartCase=>({chartCase})),
   {vaultSetup:true,bridge:true,variableSet:'universe-timeframe'},{vaultSetup:true,bridge:true,changedGroupIdentity:true},
-  ...['relative-strength','market-filter','combined','symbol-identity','market-retained','market-context','market-renko','market-delayed-symbol','market-unknown-dialog','market-symbol-timeout'].map(filterCase=>({filterCase})),
+  ...['relative-strength','market-filter','market-manual','combined','symbol-identity','market-retained','market-context','market-renko','market-delayed-symbol','market-unknown-dialog','market-symbol-timeout'].map(filterCase=>({filterCase})),
   {chartCase:'daily-categories'},{filterCase:'daily-cache'},{vaultSetup:true,closeSlowAnimation:true},{vaultSetup:true,closeBlockedByChild:true},{filterCase:'market-late-symbol'},{filterCase:'rs-warm'},{filterCase:'symbol-no-match'},{chartCase:'daily-storage-order'},{filterCase:'symbol-catalogue'},{chartCase:'exit-context'},{chartCase:'dependent-timeout'},{chartCase:'daily-passive-state'},{chartCase:'saved-visited-layout'},
   ...['Candle','P&F','Renko'].flatMap(mainChart=>['Candle','P&F','Renko'].filter(exitChart=>mainChart!=='Candle'||exitChart!=='Candle').map(exitChart=>({variantLifecycle:{mainChart,exitChart}}))),
   ...['Absolute','ATR','ATR %'].map(mode=>({variantLifecycle:{mainChart:'Renko',exitChart:'Renko',mainMode:mode,exitMode:mode}})),
   {variantLifecycle:{mainChart:'P&F',exitChart:'Renko',failure:'stale'}},{variantLifecycle:{mainChart:'Renko',exitChart:'P&F',failure:'duplicate'}},{filterCase:'market-renko-delayed'},{filterCase:'relative-strength-pnf'},{filterCase:'relative-strength-renko'},{chartCase:'warm-slow-renko'}, {missingStart:true},
   {variantLifecycle:{mainChart:'Candle',exitChart:'P&F',groupDelay:6500,captureTiming:true}},{extendTimeout:true},{declineTimeout:true},{manualChangeWhileWaiting:true},
-  {recoveryMode:'strategy'},{recoveryMode:'portfolio'},{variantLifecycle:{mainChart:'P&F',exitChart:'P&F',failure:'close-saved-report'}},{filterCase:'market-renko-restore'}
+  {recoveryMode:'strategy'},{recoveryMode:'portfolio'},{variantLifecycle:{mainChart:'P&F',exitChart:'P&F',failure:'close-saved-report'}},{filterCase:'market-renko-restore'},{filterCase:'market-slow-save'},{filterCase:'market-stuck-save'},
+  {variantLifecycle:{mainChart:'P&F',exitChart:'P&F',lateClose:true}},{extendTimeout:true,autoProgress:true},
+  {stopLater:'confirmed'},{stopLater:'ignored'},{stopLater:'advance'}
  ];
  if(fromCase===1&&!requestedChart&&!requestedFilter&&!requestedCatalogue&&!process.argv.includes('--variations')&&!process.argv.includes('--readiness')){await backgroundFocusChecks();console.log('PASS: background focus, rule/symbol/filter routing and deadline checks (12 cases).');}
  const selected=cases.filter(o=>(!requestedChart||o.chartCase===requestedChart)&&(!requestedFilter||o.filterCase===requestedFilter)&&(!requestedCatalogue||o.ruleCatalogue===requestedCatalogue)&&(!process.argv.includes('--readiness')||readinessCases.includes(o.groupCatalogue))&&(!process.argv.includes('--catalogues')||o.ruleCatalogue)&&(!process.argv.includes('--groups')||o.groupCatalogue)&&(!process.argv.includes('--setup')||o.vaultSetup)&&(!process.argv.includes('--variations')||o.variableSet)&&(!process.argv.includes('--bridge')||o.bridge)&&(!process.argv.includes('--close')||o.closeAfterWake||o.closeStuckAfterWake||o.closeSlowAnimation||o.closeBlockedByChild));
@@ -1111,7 +1250,7 @@ async function filterScenario(mode,dailySeed){
  const lastCase=Math.min(toCase,selected.length);
  for(const [index,options]of selected.slice(fromCase-1,lastCase).entries()){
   const run=()=>options.variantLifecycle?variantLifecycle(options.variantLifecycle):options.filterCase?filterScenario(options.filterCase):options.chartCase?chartScenario(options.chartCase):scenario(options);
-  if(options.chartCase==='warm-slow-renko'||options.variantLifecycle||['P&F','Renko','dependent-timeout','daily-passive-state','saved-visited-layout'].includes(options.chartCase)||['rs-warm','market-renko-delayed','relative-strength-pnf','relative-strength-renko'].includes(options.filterCase))await withFixtureTime(run);else await run();console.log('PASS: runner '+(index+fromCase)+'/'+selected.length+' '+(Object.keys(options).length?JSON.stringify(options):'baseline sequence'));
+  if(options.chartCase==='warm-slow-renko'||options.variantLifecycle||['P&F','Renko','dependent-timeout','daily-passive-state','saved-visited-layout'].includes(options.chartCase)||['rs-warm','market-slow-save','market-stuck-save','market-renko-delayed','relative-strength-pnf','relative-strength-renko'].includes(options.filterCase))await withFixtureTime(run);else await run();console.log('PASS: runner '+(index+fromCase)+'/'+selected.length+' '+(Object.keys(options).length?JSON.stringify(options):'baseline sequence'));
  }
  console.log('PASS: '+(lastCase-fromCase+1)+' runner scenarios, including source receipts, empty-library setup, dependent rule refresh, group resolution, control read-back and rejection guards. Live GWT/extension acceptance remains separate.');
 })().catch(e=>{console.error(e);process.exitCode=1;});
